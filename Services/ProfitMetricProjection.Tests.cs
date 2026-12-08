@@ -1,3 +1,4 @@
+using System.Threading;
 using System.Threading.Tasks;
 using Cassandra;
 using Cassandra.Data.Linq;
@@ -129,7 +130,7 @@ public class ProfitMetricProjectionTests
         try
         {
             using var http = new System.Net.Http.HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(30) };
-            var body = await http.GetStringAsync("/metrics");
+            var body = await ScrapeUntil(http, $"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow:yyyy-MM-dd}\"}} 100");
             Assert.That(body, Does.Contain($"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow:yyyy-MM-dd}\"}} 100"));
             Assert.That(body, Does.Contain($"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow.AddDays(-1):yyyy-MM-dd}\"}} 75"), "Closed days remain exported after midnight and receive late corrections.");
             Assert.That(body, Does.Not.Contain(owner.ToString()));
@@ -140,6 +141,143 @@ public class ProfitMetricProjectionTests
                 "The normal application's public metric registry must not acquire business data.");
         }
         finally { using var stop = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5)); await exporter.StopAsync(stop.Token); }
+    }
+
+    /// <summary>A throwing or hanging projection never fails or blocks a scrape.</summary>
+    [Test]
+    public async Task ExporterServesUnknownDaysWhileProjectionThrowsOrHangs()
+    {
+        foreach (var failure in new Func<Task<RowSet>>[] { () => throw new InvalidOperationException("fixture"), () => new TaskCompletionSource<RowSet>().Task })
+        {
+            var session = new Moq.Mock<ISession>();
+            session.Setup(s => s.ExecuteAsync(Moq.It.IsAny<IStatement>())).Returns(failure);
+            await using var exporter = await StartExporter(session.Object);
+            var body = await exporter.Scrape();
+            Assert.That(body, Does.Contain($"sky_fliptracker_profit_complete{{day=\"{DateTime.UtcNow:yyyy-MM-dd}\"}} 0"));
+            Assert.That(body, Does.Not.Contain("sky_fliptracker_realized_profit_coins{"));
+        }
+    }
+
+    /// <summary>One refresh reads the opt-out set once; a day that fails to read is incomplete.</summary>
+    [Test]
+    public async Task ExporterReadsErasedOnceAndPublishesAFailedDayAsIncomplete()
+    {
+        var yesterday = DateTime.UtcNow.Date.AddDays(-1);
+        var session = new FixtureSession(statement => statement.QueryValues?.FirstOrDefault() is DateTime day && day == yesterday);
+        await using var exporter = await StartExporter(session.Mock.Object);
+        var body = await exporter.ScrapeUntil($"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow:yyyy-MM-dd}\"}} 0");
+        Assert.That(body, Does.Contain($"sky_fliptracker_profit_complete{{day=\"{yesterday:yyyy-MM-dd}\"}} 0"));
+        Assert.That(body, Does.Not.Contain($"sky_fliptracker_realized_profit_coins{{day=\"{yesterday:yyyy-MM-dd}\"}}"));
+        Assert.That(session.ErasedReads, Is.EqualTo(1), "The opt-out set is read once per refresh, not once per day.");
+    }
+
+    /// <summary>A failed refresh keeps the last good snapshot and is counted.</summary>
+    [Test]
+    public async Task ExporterKeepsTheLastGoodSnapshotWhenARefreshFails()
+    {
+        var failing = false;
+        var session = new FixtureSession(statement => failing && statement.QueryString.Contains("profit_metric_erased"));
+        await using var exporter = await StartExporter(session.Mock.Object, refreshSeconds: 1);
+        var good = $"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow:yyyy-MM-dd}\"}} 0";
+        await exporter.ScrapeUntil(good);
+        failing = true;
+        var body = await exporter.ScrapeUntil("sky_fliptracker_profit_refresh_failures 1");
+        Assert.That(body, Does.Contain(good));
+        Assert.That(body, Does.Contain("sky_fliptracker_profit_snapshot_age_seconds"));
+    }
+
+    /// <summary>Stale opt-out data suppresses cached coins even while the refresh cannot read Cassandra.</summary>
+    [Test]
+    public async Task ExporterSuppressesCachedCoinsWhenPrivacyGoesStaleDuringFailedRefresh()
+    {
+        var failing = false;
+        var session = new FixtureSession(statement => failing && statement.QueryString.Contains("profit_metric_erased"));
+        await using var exporter = await StartExporter(session.Mock.Object, refreshSeconds: 1);
+        var today = $"day=\"{DateTime.UtcNow:yyyy-MM-dd}\"";
+        await exporter.ScrapeUntil($"sky_fliptracker_realized_profit_coins{{{today}}} 0");
+        failing = true;
+        typeof(ProfitMetricProjection).GetField("privacyLoadedAt", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .SetValue(exporter.Projection, DateTime.UtcNow.AddHours(-3));
+        var body = await exporter.Scrape();
+        Assert.That(body, Does.Contain($"sky_fliptracker_profit_complete{{{today}}} 0"));
+        Assert.That(body, Does.Not.Contain("sky_fliptracker_realized_profit_coins{"));
+    }
+
+    private sealed class FixtureSession
+    {
+        public Moq.Mock<ISession> Mock { get; } = new();
+        public int ErasedReads;
+
+        public FixtureSession(Func<SimpleStatement, bool> fails)
+        {
+            Mock.Setup(s => s.ExecuteAsync(Moq.It.IsAny<IStatement>())).Returns((IStatement statement) => Answer((SimpleStatement)statement, fails));
+        }
+
+        private Task<RowSet> Answer(SimpleStatement statement, Func<SimpleStatement, bool> fails)
+        {
+            if (statement.QueryString.Contains("profit_metric_erased")) Interlocked.Increment(ref ErasedReads);
+            if (fails(statement)) return Task.FromException<RowSet>(new InvalidOperationException("fixture read timeout"));
+            return Task.FromResult(new RowSet());
+        }
+    }
+
+    /// <summary>BackgroundService starts the listener asynchronously, so only a refused connection is retried.</summary>
+    private static async Task<string> Scrape(System.Net.Http.HttpClient http)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return await http.GetStringAsync("/metrics"); }
+            catch (System.Net.Http.HttpRequestException e) when (e.HttpRequestError == System.Net.Http.HttpRequestError.ConnectionError && attempt < 50)
+            {
+                await Task.Delay(100);
+            }
+        }
+    }
+
+    private static async Task<string> ScrapeUntil(System.Net.Http.HttpClient http, string expected)
+    {
+        var body = "";
+        for (var attempt = 0; attempt < 100 && !body.Contains(expected); attempt++)
+        {
+            if (attempt > 0) await Task.Delay(100);
+            body = await Scrape(http);
+        }
+        Assert.That(body, Does.Contain(expected));
+        return body;
+    }
+
+    private sealed class RunningExporter(ProfitMetricExporter exporter, System.Net.Http.HttpClient http, ProfitMetricProjection projection) : IAsyncDisposable
+    {
+        public ProfitMetricProjection Projection => projection;
+        public Task<string> Scrape() => ProfitMetricProjectionTests.Scrape(http);
+        public Task<string> ScrapeUntil(string expected) => ProfitMetricProjectionTests.ScrapeUntil(http, expected);
+
+        public async ValueTask DisposeAsync()
+        {
+            http.Dispose();
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await exporter.StopAsync(stop.Token);
+            exporter.Dispose();
+        }
+    }
+
+    private static async Task<RunningExporter> StartExporter(ISession session, int refreshSeconds = 300)
+    {
+        var reservation = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        reservation.Start();
+        var port = ((System.Net.IPEndPoint)reservation.LocalEndpoint).Port;
+        reservation.Stop();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string>
+        {
+            ["ProfitMetrics:Enabled"] = "true", ["ProfitMetrics:CoverageStartUtc"] = DateTime.UtcNow.Date.AddDays(-30).ToString("yyyy-MM-ddTHH:mm:ssZ"),
+            ["ProfitMetrics:Port"] = port.ToString(), ["ProfitMetrics:RefreshSeconds"] = refreshSeconds.ToString()
+        }).Build();
+        var projection = new ProfitMetricProjection(session, config);
+        projection.PrivacyLoaded();
+        var exporter = new ProfitMetricExporter(projection, config, NullLogger<ProfitMetricExporter>.Instance);
+        await exporter.StartAsync(default);
+        var http = new System.Net.Http.HttpClient { BaseAddress = new Uri($"http://{System.Net.IPAddress.Loopback}:{port}"), Timeout = TimeSpan.FromSeconds(5) };
+        return new RunningExporter(exporter, http, projection);
     }
 
     private sealed class MissingSource

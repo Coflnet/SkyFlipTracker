@@ -41,6 +41,8 @@ public sealed class ProfitMetricProjection
     }
 
     public void PrivacyLoaded() => privacyLoadedAt = DateTime.UtcNow;
+    /// <summary>Opt-out data was loaded recently enough to publish coins.</summary>
+    public bool PrivacyCurrent => privacyLoadedAt >= DateTime.UtcNow.AddHours(-2);
     public DateTime CoverageStart => coverage;
 
     internal sealed record SaleRevision(long Timestamp, DateTime Day, Guid Owner);
@@ -147,10 +149,21 @@ public sealed class ProfitMetricProjection
     public async Task<Snapshot> Read(DateTime day, CancellationToken token = default)
     {
         day = DateTime.SpecifyKind(day.Date, DateTimeKind.Utc);
-        if (!Enabled || day < coverage || day > DateTime.UtcNow.Date) return new(day, false, null, "outside_coverage");
-        if (privacyLoadedAt < DateTime.UtcNow.AddHours(-2)) return new(day, false, null, "privacy_not_current");
+        return Unavailable(day) ?? await Read(day, await ReadErased(), token);
+    }
+
+    /// <summary>Read the permanent opt-out set once, so one refresh can share it across days.</summary>
+    public async Task<IReadOnlySet<Guid>> ReadErased()
+    {
         var erasedRows = await Execute("SELECT flipper FROM profit_metric_erased LIMIT 10001");
-        var erased = erasedRows.Select(row => row.GetValue<Guid>("flipper")).ToHashSet();
+        return erasedRows.Select(row => row.GetValue<Guid>("flipper")).ToHashSet();
+    }
+
+    /// <summary>Read a bounded single UTC day using an opt-out set loaded by <see cref="ReadErased"/>.</summary>
+    public async Task<Snapshot> Read(DateTime day, IReadOnlySet<Guid> erased, CancellationToken token)
+    {
+        day = DateTime.SpecifyKind(day.Date, DateTimeKind.Utc);
+        if (Unavailable(day) is { } unavailable) return unavailable;
         if (erased.Count > 10_000) return new(day, false, null, "privacy_limit");
         long total = 0;
         var count = 0;
@@ -169,5 +182,12 @@ public sealed class ProfitMetricProjection
             }
         }
         return Math.Abs((decimal)total) > 9_007_199_254_740_991m ? new(day, false, null, "precision_limit") : new(day, true, total, "ok");
+    }
+
+    private Snapshot Unavailable(DateTime day)
+    {
+        if (!Enabled || day < coverage || day > DateTime.UtcNow.Date) return new(day, false, null, "outside_coverage");
+        if (!PrivacyCurrent) return new(day, false, null, "privacy_not_current");
+        return null;
     }
 }
