@@ -217,10 +217,6 @@ public class RepresentationConverter
             // reassign cause flattened nbt has to be copied
             var converted = FromItemRepresent(itemStateAtTrade);
             buy.FlatenedNBT = converted.FlatenedNBT;
-            if(buy.FlatenedNBT.TryGetValue("hot_potato_count", out var hpc))
-            {
-                buy.FlatenedNBT["hpc"] = hpc;
-            }
             buy.Enchantments = converted.Enchantments;
             buy.Tier = converted.Tier;
             buy.Reforge = converted.Reforge;
@@ -262,5 +258,8 @@ public class RepresentationConverter
         auction.Reforge = Enum.TryParse<ItemReferences.Reforge>(i.ExtraAttributes.FirstOrDefault(a => a.Key == "modifier").Value?.ToString() ?? "", out var reforge) ? reforge : ItemReferences.Reforge.Unknown;
         i.ExtraAttributes.Remove("modifier");
         auction.SetFlattenedNbt(NBT.FlattenNbtData(NBT.FromDeserializedJson(i.ExtraAttributes)));
+        // Auction NBT uses hpc for the potato book count.
+        if (auction.FlatenedNBT.TryGetValue("hot_potato_count", out var hpc))
+            auction.FlatenedNBT["hpc"] = hpc;
     }
 }
