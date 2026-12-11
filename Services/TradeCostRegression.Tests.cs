@@ -21,6 +21,63 @@ public class TradeCostRegressionTests
     private static readonly DateTime Sold = new(2026, 9, 9, 22, 31, 55, 738);
     private const long Coins = 1000001;
 
+    [Test]
+    public void FromItemRepresentIncludesPotatoBookAlias()
+    {
+        var item = new PlayerState.Client.Model.Item
+        {
+            ExtraAttributes = new() { ["hot_potato_count"] = 15 }
+        };
+        var converter = new RepresentationConverter(NullLogger<RepresentationConverter>.Instance, null);
+
+        var auction = converter.FromItemRepresent(item);
+
+        Assert.That(auction.FlatenedNBT.GetValueOrDefault("hpc"), Is.EqualTo("15"));
+        Assert.That(auction.FlatenedNBT.GetValueOrDefault("hot_potato_count"), Is.EqualTo("15"));
+    }
+
+    [Test]
+    public async Task AuctionSaleDoesNotChargeForPotatoBooksAlreadyOnTradePurchase()
+    {
+        const long purchaseCost = 215_000_000;
+        var trade = CreateTrade(purchaseCost,
+            [new("DAEDALUS_AXE", "Withered Daedalus Blade", """{"hot_potato_count":15,"modifier":"withered","tier":5}""", 0)],
+            (_, _) => 0);
+        var item = trade.States.Single();
+        var sell = new SaveAuction
+        {
+            Uuid = Guid.NewGuid().ToString("N"),
+            UId = item.Id.Value,
+            AuctioneerId = Player.ToString("N"),
+            Tag = item.Tag,
+            ItemName = item.ItemName,
+            End = Sold,
+            StartingBid = 229_000_000,
+            HighestBidAmount = 229_000_000,
+            Tier = Tier.LEGENDARY,
+            Reforge = ItemReferences.Reforge.withered,
+            FlatenedNBT = new()
+            {
+                ["uid"] = item.ExtraAttributes["uid"].ToString(),
+                ["uuid"] = item.ExtraAttributes["uuid"].ToString(),
+                ["hpc"] = "15"
+            }
+        };
+        var prices = new Mock<IPriceProvider>();
+        prices.Setup(p => p.CostOf(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<long>(), It.IsAny<Dictionary<string, string>>()))
+            .ReturnsAsync((string itemTag, string label, long amount, Dictionary<string, string> filters) => new PastFlip.ProfitChange(label, -amount));
+        var priceFactory = Mock.Of<IPriceProviderFactory>(factory => factory.Create(It.IsAny<SaveAuction>()) == prices.Object);
+        var profitChanges = new ProfitChangeService(null, null, null, NullLogger<ProfitChangeService>.Instance,
+            null, null, null, priceFactory, null);
+
+        var flip = (await IndexSales(trade, [sell], null, profitChanges)).Single();
+
+        Assert.That(flip.PurchaseCost, Is.EqualTo(purchaseCost));
+        var labels = flip.ProfitChanges.Select(change => change.Label).ToList();
+        Assert.That(labels, Does.Contain("Item was bought via trade for 215000000 coins"));
+        Assert.That(labels.Where(label => label.Contains("POTATO_BOOK")), Is.Empty);
+    }
+
     /// <summary>Unknown barter costs retain sales without fabricated profits.</summary>
     [Test]
     public async Task UnresolvedDragonConsiderationPreservesSalesWithoutInventingProfit()
@@ -524,7 +581,8 @@ public class TradeCostRegressionTests
     }
 
     /// <summary>Sells the items in one batch, each item's only known source being the trade.</summary>
-    private static async Task<List<PastFlip>> IndexSales(Trade trade, List<SaveAuction> sells, FlipSumaryEventProducer producer)
+    private static async Task<List<PastFlip>> IndexSales(Trade trade, List<SaveAuction> sells, FlipSumaryEventProducer producer,
+        ProfitChangeService profitChanges = null)
     {
         trade.Api.Setup(x => x.TransactionUuidItemIdPostAsync(It.IsAny<List<Guid>>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(trade.States.Where(s => sells.Any(sell => sell.UId == s.Id)).ToDictionary(s => s.ExtraAttributes["uuid"].ToString(), s => new List<long> { s.Id.Value }));
@@ -535,11 +593,15 @@ public class TradeCostRegressionTests
         var saved = new System.Collections.Concurrent.ConcurrentBag<PastFlip>();
         var storage = new Mock<FlipStorageService>(null, null, null);
         storage.Setup(x => x.SaveFlip(It.IsAny<PastFlip>())).Callback<PastFlip>(saved.Add).Returns(Task.CompletedTask);
-        var changes = new Mock<ProfitChangeService>(null, null, null, null, null, null, null, null, null);
-        changes.Setup(x => x.GetChanges(It.IsAny<SaveAuction>(), It.IsAny<SaveAuction>()))
-            .Returns(() => Task.FromResult(new List<PastFlip.ProfitChange>()));
+        if (profitChanges == null)
+        {
+            var changes = new Mock<ProfitChangeService>(null, null, null, null, null, null, null, null, null);
+            changes.Setup(x => x.GetChanges(It.IsAny<SaveAuction>(), It.IsAny<SaveAuction>()))
+                .Returns(() => Task.FromResult(new List<PastFlip.ProfitChange>()));
+            profitChanges = changes.Object;
+        }
         var tracker = new TrackerService(null, NullLogger<TrackerService>.Instance, auctions.Object,
-            producer, null, changes.Object, storage.Object, new ActivitySource("bundle-sale"),
+            producer, null, profitChanges, storage.Object, new ActivitySource("bundle-sale"),
             null, null, new Mock<Settings.Client.Api.ISettingsApi>().Object, trade.Items.Object, trade.Api.Object, trade.Converter);
 
         await tracker.IndexCassandra(sells);
