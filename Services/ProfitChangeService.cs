@@ -773,29 +773,36 @@ public class ProfitChangeService
                 yield break;
             sellTier--;
         }
-        Console.WriteLine($"buy tier {(int)buy.Tier} {buy.Tier} sell tier {(int)sellTier} {sellTier}");
-        for (int i = ((int)buy.Tier); i < (int)sellTier; i++)
+        List<Crafts.Client.Model.KatUpgradeResult> allCosts = [];
+        List<Crafts.Client.Model.KatUpgradeCost> rawCosts = null;
+        // Recalculating sales before 0.28 must use the old Scatha recipes. The actual upgrade time is unavailable.
+        if (sell.Tag == "PET_SCATHA" && sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc))
+            rawCosts =
+            [
+                new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 125_000_000, Material = "ENCHANTED_HARD_STONE", Amount = 64 },
+                new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.EPIC, Cost = 250_000_000, Material = "ENCHANTED_HARD_STONE", Amount = 256 }
+            ];
+        else
+            allCosts = await BulkFetchGate.Shared.Run(() => katApi.GetAllKatAsync(0, default))
+                ?? throw new System.Net.Http.HttpRequestException("could not get kat costs from crafts api");
+        // The pet is levelled anyway (exp cost is counted separately), so use the higher level for the Kat discount.
+        var level = Math.Max(ParsePetLevel(buy.ItemName), ParsePetLevel(sell.ItemName));
+        for (int i = (int)buy.Tier; i < (int)sellTier; i++)
         {
-            var allCosts = await BulkFetchGate.Shared.Run(() => katApi.GetAllKatAsync(0, default));
-            if (allCosts == null)
-                throw new System.Net.Http.HttpRequestException("could not get kat costs from crafts api");
-            var cost = allCosts.Where(c => ((int)c.TargetRarity) > i && c.CoreData.ItemTag == sell.Tag)
-                        .OrderBy(c => c.TargetRarity).FirstOrDefault();
-            var upgradeCost = (double?)cost?.CoreData?.Cost;
-            var tierName = (i >= (int)Core.Tier.LEGENDARY) ? sell.Tier.ToString() : ((Core.Tier)i + 1).ToString();
+            var target = i >= (int)Core.Tier.LEGENDARY ? sellTier : (Core.Tier)i + 1;
+            // Live offers can omit a step when either rarity has no auctions.
+            var cost = allCosts.FirstOrDefault(c => c.CoreData.ItemTag == sell.Tag
+                && (int)c.CoreData.BaseRarity == i && (int)c.TargetRarity == (int)target);
+            var tierName = target.ToString();
             var materialTitle = $"Kat materials for {tierName}";
-            // the pet is levelled anyway (exp cost is counted separately), upgrading at the higher level gets the bigger kat discount
-            var level = Math.Max(ParsePetLevel(buy.ItemName), ParsePetLevel(sell.ItemName));
+            int baseCost;
             var costAdded = false;
             if (cost == null || cost.MaterialCost >= 1_000_000 || level > 2)
             {
-                // approximate cost with raw
-                var rawCost = await BulkFetchGate.Shared.Run(() => katApi.GetUpgradeDataAsync());
                 var rarityInt = i;
                 if (i > (int)Core.Tier.LEGENDARY)
                     break;
                 Console.WriteLine($"kat upgrade cost {(Core.Tier)rarityInt}({rarityInt}) {cost?.TargetRarity} {sell.Tier}");
-                var raw = rawCost.Where(c => ((int)c.BaseRarity) == rarityInt && sell.Tag.EndsWith(c.Name.Replace(' ', '_').ToUpper())).FirstOrDefault();
                 if (i == 5 && sell.Tag == "PET_JERRY")
                 {
                     yield return await priceProvider.CostOf("PET_ITEM_TOY_JERRY", "Jerry 3d glasses");
@@ -832,13 +839,16 @@ public class ProfitChangeService
                     };
                     continue;
                 }
+                rawCosts ??= await BulkFetchGate.Shared.Run(() => katApi.GetUpgradeDataAsync());
+                var raw = rawCosts.FirstOrDefault(c => (int)c.BaseRarity == i
+                    && string.Equals(sell.Tag, "PET_" + c.Name.Replace(' ', '_'), StringComparison.OrdinalIgnoreCase));
                 if (raw == null)
                 {
                     // missing price data must not fail the whole flip, treat the upgrade cost as unknown
                     logger.LogWarning("could not find kat cost for tier {tier}({tierName}) and tag {tag} {buy} -> {sell}, skipping cost", i, (Core.Tier)rarityInt, sell.Tag, buy.Uuid, sell.Uuid);
                     continue;
                 }
-                upgradeCost = raw.Cost * (1.0 - 0.003 * level);
+                baseCost = raw.Cost;
                 if (raw.Material != null)
                 {
                     costAdded = true;
@@ -846,7 +856,8 @@ public class ProfitChangeService
                 }
             }
             else
-                upgradeCost = cost.CoreData.Cost * (1.0 - 0.003 * level);
+                baseCost = cost.CoreData.Cost;
+            var upgradeCost = baseCost * (1.0 - 0.003 * level);
             // The upgrade time is unavailable, so use the recorded sale time on recalculation.
             if (sell.End >= AuraKatStart && sell.End < AuraEnd)
                 upgradeCost *= 1.5;

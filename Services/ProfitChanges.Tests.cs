@@ -265,91 +265,55 @@ public class ProfitChangeTests
         Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(rawCost ? -800_000 : -50));
     }
 
+    private static List<Crafts.Client.Model.KatUpgradeCost> ScathaCosts() =>
+    [
+        new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.COMMON, Cost = 50_000, Material = "GEMSTONE_MIXTURE", Amount = 4 },
+        new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.UNCOMMON, Cost = 100_000, Material = "GEMSTONE_MIXTURE", Amount = 8 },
+        new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 250_000, Material = "GEMSTONE_MIXTURE", Amount = 16 },
+        new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.EPIC, Cost = 500_000, Material = "GEMSTONE_MIXTURE", Amount = 32 }
+    ];
+
     [Test]
-    public async Task ScathaUpgrade()
+    public async Task ScathaUsesEachRecipeOnceWhenOnlyRareToEpicHasLiveAuctions()
     {
-        var buy = new Core.SaveAuction()
-        {
-            Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_SCATHA",
-            HighestBidAmount = 1000,
-            FlatenedNBT = new(),
-            Tier = Core.Tier.RARE
-        };
-        var sell = new Core.SaveAuction()
-        {
-            Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_SCATHA",
-            HighestBidAmount = 200_000_000,
-            FlatenedNBT = new(),
-            Tier = Core.Tier.EPIC
-        };
-        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(KatResponse("PET_ENDER_DRAGON"));
-        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>()
-        {
-            new Crafts.Client.Model.KatUpgradeCost()
-            {
-                Name = "Scatha",
-                BaseRarity = Crafts.Client.Model.Tier.RARE,
-                Hours = 168,
-                Cost = 125000000,
-                Material = "ENCHANTED_HARD_STONE",
-                Amount = 64
-            }
-        });
-        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
-                .ReturnsAsync(() => new() { Median = 1_000_000 });
+        var buy = CreateAuction("PET_SCATHA", "[Lvl 1] Scatha", 93_000_000, Core.Tier.COMMON);
+        var sell = CreateAuction("PET_SCATHA", "[Lvl 1] Scatha", 272_650_000, Core.Tier.LEGENDARY);
+        sell.End = new DateTime(2026, 12, 11, 0, 0, 0, DateTimeKind.Utc);
+        var live = KatResponse("PET_SCATHA").Single(c => c.TargetRarity == Crafts.Client.Model.Tier.EPIC);
+        live.CoreData.Cost = 250_000;
+        live.GetType().GetProperty("MaterialCost").SetValue(live, 16_000);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult> { live });
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(ScathaCosts());
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("GEMSTONE_MIXTURE", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+
         var changes = await service.GetChanges(buy, sell);
-        Assert.That(changes.Count, Is.EqualTo(3));
-        var all = JsonConvert.SerializeObject(changes, Formatting.Indented);
-        Assert.That(changes[0].Amount, Is.EqualTo(-7001200));
-        Assert.That(changes[2].Label, Is.EqualTo("Kat cost for EPIC"), all);
-        Assert.That(changes[1].Amount, Is.EqualTo(-64000000), changes[1].Label);
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-195626200));
+
+        Assert.That(changes.Where(c => c.Label.StartsWith("Kat cost")).Select(c => c.Amount),
+            Is.EqualTo(new[] { -49_850, -99_700, -249_250, -498_500 }));
+        Assert.That(changes.Where(c => c.Label.StartsWith("Kat materials")).Select(c => c.Amount),
+            Is.EqualTo(new[] { -4_000, -8_000, -16_000, -32_000 }));
     }
 
     /// <summary>
     /// A pet bought at level 1 and sold at level 100 was levelled before the kat upgrade, so the level 100 discount applies (issue #176)
     /// </summary>
-    [Test]
-    public async Task ScathaLevelledBeforeUpgradeGetsLevelDiscount()
+    [TestCase("2026-12-07", 87_500_000, "ENCHANTED_HARD_STONE", 64)]
+    [TestCase("2026-12-09", 175_000, "GEMSTONE_MIXTURE", 16)]
+    public async Task ScathaLevelledBeforeUpgradeGetsLevelDiscount(string date, long coins, string material, int amount)
     {
-        var buy = new Core.SaveAuction()
-        {
-            Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_SCATHA",
-            HighestBidAmount = 79_700_000,
-            FlatenedNBT = new(),
-            ItemName = "[Lvl 1] Scatha",
-            Tier = Core.Tier.RARE
-        };
-        var sell = new Core.SaveAuction()
-        {
-            Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_SCATHA",
-            HighestBidAmount = 427_000_000,
-            FlatenedNBT = new(),
-            ItemName = "[Lvl 100] Scatha",
-            Tier = Core.Tier.EPIC
-        };
+        var buy = CreateAuction("PET_SCATHA", "[Lvl 1] Scatha", 79_700_000, Core.Tier.RARE);
+        var sell = CreateAuction("PET_SCATHA", "[Lvl 100] Scatha", 427_000_000, Core.Tier.EPIC);
+        sell.End = DateTime.Parse(date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
         katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(KatResponse("PET_ENDER_DRAGON"));
-        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>()
-        {
-            new Crafts.Client.Model.KatUpgradeCost()
-            {
-                Name = "Scatha",
-                BaseRarity = Crafts.Client.Model.Tier.RARE,
-                Hours = 168,
-                Cost = 125000000,
-                Material = "ENCHANTED_HARD_STONE",
-                Amount = 64
-            }
-        });
-        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
-                .ReturnsAsync(() => new() { Median = 1_000 });
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(ScathaCosts());
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(material, null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+
         var changes = await service.GetChanges(buy, sell);
-        var katCost = changes.Single(c => c.Label == "Kat cost for EPIC");
-        Assert.That(katCost.Amount, Is.EqualTo(-87_500_000), JsonConvert.SerializeObject(changes, Formatting.Indented));
+
+        Assert.That(changes.Single(c => c.Label == "Kat cost for EPIC").Amount, Is.EqualTo(-coins));
+        Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC").Amount, Is.EqualTo(-amount * 1_000));
     }
 
     [Test]
