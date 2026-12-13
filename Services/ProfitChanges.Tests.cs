@@ -235,34 +235,20 @@ public class ProfitChangeTests
     [TestCase("2025-11-28", false, 398_800_000)]
     [TestCase("2025-12-15", false, 598_200_000)]
     [TestCase("2026-11-29", false, 398_800_000)]
-    public async Task KatAuraSurchargeOnlyAppliesDuringHistoricalEvent(string date, bool rawCost, long expectedCoins)
+    public async Task KatAuraSurchargeOnlyAppliesDuringHistoricalEvent(string date, bool maxLevel, long expectedCoins)
     {
-        var level = rawCost ? 100 : 1;
+        var level = maxLevel ? 100 : 1;
         var buy = CreateAuction("PET_ENDER_DRAGON", $"[Lvl {level}] Ender Dragon");
         var sell = CreateAuction("PET_ENDER_DRAGON", $"[Lvl {level}] Ender Dragon", tier: Core.Tier.LEGENDARY);
         sell.End = DateTime.Parse(date, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
         buy.End = sell.End.AddDays(-1);
-        var costs = KatResponse("PET_ENDER_DRAGON");
-        costs.Single(c => c.TargetRarity == Crafts.Client.Model.Tier.LEGENDARY).CoreData.Cost = 400_000_000;
-        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(costs);
-        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>()
-        {
-            new()
-            {
-                Name = "Ender Dragon",
-                BaseRarity = Crafts.Client.Model.Tier.EPIC,
-                Cost = 400_000_000,
-                Material = "SUMMONING_EYE",
-                Amount = 8
-            }
-        });
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("SUMMONING_EYE", null, 0, default))
             .ReturnsAsync(() => new() { Median = 100_000 });
 
         var changes = await service.GetChanges(buy, sell);
 
         Assert.That(changes.Single(c => c.Label == "Kat cost for LEGENDARY").Amount, Is.EqualTo(-expectedCoins));
-        Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(rawCost ? -800_000 : -50));
+        Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(-800_000));
     }
 
     private static List<Crafts.Client.Model.KatUpgradeCost> ScathaCosts() =>
@@ -314,6 +300,35 @@ public class ProfitChangeTests
 
         Assert.That(changes.Single(c => c.Label == "Kat cost for EPIC").Amount, Is.EqualTo(-coins));
         Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC").Amount, Is.EqualTo(-amount * 1_000));
+    }
+
+    [Test]
+    public async Task BeforeReworkUsesHistoricalRecipeInsteadOfCurrentOffers()
+    {
+        var buy = CreateAuction("PET_ENDERMAN", "[Lvl 1] Enderman");
+        var sell = CreateAuction("PET_ENDERMAN", "[Lvl 1] Enderman", tier: Core.Tier.LEGENDARY);
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_EYE_OF_ENDER", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+        var changes = await service.GetChanges(buy, sell);
+        Assert.That(changes.Single(c => c.Label == "Kat cost for LEGENDARY").Amount, Is.EqualTo(-39_880_000));
+        Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(-800));
+    }
+
+    [Test]
+    public async Task KatRecipeIncludesEveryMaterialOnce()
+    {
+        var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.RARE);
+        var sell = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep");
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult>());
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>
+        {
+            new() { Name = "Sheep", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 25_000,
+                Material = "MUTTON", Amount = 16, Material2 = "ENCHANTED_WOOL", Amount2 = 16 }
+        });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("MUTTON", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_WOOL", null, 0, default)).ReturnsAsync(() => new() { Median = 250 });
+        var changes = await service.GetChanges(buy, sell);
+        Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC (x2)").Amount, Is.EqualTo(-5_600));
     }
 
     [Test]

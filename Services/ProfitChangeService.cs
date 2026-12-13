@@ -763,6 +763,13 @@ public class ProfitChangeService
         return !(tag.StartsWith("PET_SKIN_") || tag.StartsWith("PET_ITEM_") || tag == "PET_ITEM" || tag == "PET_CAKE" || tag == "PET_SATCHEL");
     }
 
+    // Last pre-0.28 SkyCrafts/Data/KatUpgrade.json (4fc360c). Never overwrite with live observations.
+    private static readonly Lazy<List<Crafts.Client.Model.KatUpgradeCost>> BeforePetRework = new(() =>
+    {
+        using var reader = new System.IO.StreamReader(typeof(ProfitChangeService).Assembly.GetManifestResourceStream("Kat-0.27.json"));
+        return JsonConvert.DeserializeObject<List<Crafts.Client.Model.KatUpgradeCost>>(reader.ReadToEnd());
+    });
+
     private async IAsyncEnumerable<PastFlip.ProfitChange> GetPetRarityUpgrades(Core.SaveAuction buy, Core.SaveAuction sell, IPriceProvider priceProvider)
     {
         var sellTier = sell.Tier;
@@ -775,13 +782,9 @@ public class ProfitChangeService
         }
         List<Crafts.Client.Model.KatUpgradeResult> allCosts = [];
         List<Crafts.Client.Model.KatUpgradeCost> rawCosts = null;
-        // Recalculating sales before 0.28 must use the old Scatha recipes. The actual upgrade time is unavailable.
-        if (sell.Tag == "PET_SCATHA" && sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc))
-            rawCosts =
-            [
-                new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 125_000_000, Material = "ENCHANTED_HARD_STONE", Amount = 64 },
-                new() { Name = "Scatha", BaseRarity = Crafts.Client.Model.Tier.EPIC, Cost = 250_000_000, Material = "ENCHANTED_HARD_STONE", Amount = 256 }
-            ];
+        // A sale before 0.28 cannot have used the new recipes. The actual upgrade timestamp isn't recorded.
+        if (sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc))
+            rawCosts = BeforePetRework.Value;
         else
             allCosts = await BulkFetchGate.Shared.Run(() => katApi.GetAllKatAsync(0, default))
                 ?? throw new System.Net.Http.HttpRequestException("could not get kat costs from crafts api");
@@ -796,8 +799,8 @@ public class ProfitChangeService
             var tierName = target.ToString();
             var materialTitle = $"Kat materials for {tierName}";
             int baseCost;
-            var costAdded = false;
-            if (cost == null || cost.MaterialCost >= 1_000_000 || level > 2)
+            var useRecipe = cost == null || cost.MaterialCost >= 1_000_000 || level > 2;
+            if (useRecipe)
             {
                 var rarityInt = i;
                 if (i > (int)Core.Tier.LEGENDARY)
@@ -849,11 +852,10 @@ public class ProfitChangeService
                     continue;
                 }
                 baseCost = raw.Cost;
-                if (raw.Material != null)
-                {
-                    costAdded = true;
-                    yield return await priceProvider.CostOf(raw.Material, materialTitle, raw.Amount);
-                }
+                foreach (var (tag, count) in new[] { (raw.Material, raw.Amount), (raw.Material2, raw.Amount2),
+                    (raw.Material3, raw.Amount3), (raw.Material4, raw.Amount4) })
+                    if (tag != null && count > 0)
+                        yield return await priceProvider.CostOf(tag, materialTitle, count);
             }
             else
                 baseCost = cost.CoreData.Cost;
@@ -864,7 +866,7 @@ public class ProfitChangeService
             if (upgradeCost > 2_000_000)
                 Console.WriteLine($"kat upgrade cost for {tierName} {sell.Tag} {sell.Uuid} is {upgradeCost} at level {level} {JsonConvert.SerializeObject(cost?.CoreData)}");
             yield return new($"Kat cost for {tierName}", (long)-upgradeCost);
-            if (cost?.MaterialCost > 0 && !costAdded)
+            if (!useRecipe && cost.MaterialCost > 0)
                 yield return new(materialTitle, (long)-cost.MaterialCost);
             if (i == (int)Core.Tier.LEGENDARY)
                 break;

@@ -9,6 +9,8 @@
 
   <ItemGroup>
     <ProjectReference Include="../dev/hypixel.csproj" />
+    <EmbeddedResource Include="Data/Kat-0.27.json" LogicalName="Kat-0.27.json" />
+    <Content Remove="Data/Kat-0.27.json" />
   </ItemGroup>
   <PropertyGroup>
     <DefaultItemExcludes>$(DefaultItemExcludes);Client\**\*</DefaultItemExcludes>
