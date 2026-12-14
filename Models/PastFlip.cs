@@ -108,6 +108,13 @@ public class PastFlip
         [Key(3)]
         public long ContextItemId { get; set; }
 
+        // Folded into FlipFlags.UncertainCost before persistence.
+        [IgnoreMember]
+        internal bool PriceUnavailable { get; init; }
+
+        internal static ProfitChange Unavailable(string title, string item) =>
+            new($"{title} ({item} price unavailable)", 0L) { PriceUnavailable = true };
+
         /// <summary>
         /// Creates a new profit change
         /// </summary>

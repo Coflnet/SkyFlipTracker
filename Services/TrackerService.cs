@@ -20,14 +20,15 @@ using Coflnet.Sky.PlayerState.Client.Model;
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Configuration;
 
-namespace Coflnet.Sky.SkyAuctionTracker.Services
-{
+namespace Coflnet.Sky.SkyAuctionTracker.Services;
+
     public class TrackerService
     {
         private readonly TrackerDbContext db;
         private readonly ILogger<TrackerService> logger;
         private static readonly TimeSpan RodCreditWindow = TimeSpan.FromDays(14);
         private readonly IAuctionsApi auctionsApi;
+        private static readonly AuctionJson auctionJson = new(dev.Logger.Factory.CreateLogger<AuctionJson>());
         private readonly FlipSumaryEventProducer flipSumaryEventProducer;
         private readonly IServiceScopeFactory scopeFactory;
         private readonly ProfitChangeService profitChangeService;
@@ -302,7 +303,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             var auctions = await Task.WhenAll(toRefresh.Select(async a =>
             {
                 var originalResp = await auctionsApi.ApiAuctionAuctionUuidGetWithHttpInfoAsync(a.ToString("N"));
-                return JsonConvert.DeserializeObject<ApiSaveAuction>(originalResp.RawContent);
+                return auctionJson.Read(originalResp.RawContent);
             }));
             logger.LogInformation("Refreshing flips {auctions}", JsonConvert.SerializeObject(auctions));
             await IndexCassandra(auctions, true);
@@ -463,22 +464,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                         flags &= ~FlipFlags.DifferentBuyer; // the purchase is now the seller's own rod
                     var purchaseId = GetId(buy.Uuid);
                     var flipFound = finders.Where(f => f != null && f.AuctionId == purchaseId).OrderBy(f => f.Timestamp).FirstOrDefault();
-                    var unmeasured = buy.HighestBidAmount < 0 || flags.HasFlag(FlipFlags.UncertainCost);
-                    if (!unmeasured && !removedFromRod)
-                        flipSumaryEventProducer?.Produce(new FlipSumaryEvent()
-                        {
-                            Flipper = item.sell.AuctioneerId,
-                            Buy = buy,
-                            Sell = item.sell,
-                            Finder = flipFound,
-                            Profit = (int)(item.sell.HighestBidAmount - buy?.HighestBidAmount ?? 0),
-                        });
                     if (buy.AuctioneerId == null)
                         logger.LogInformation($"trade produced  {item.buy.ItemTag}");
                     List<PastFlip.ProfitChange> changes = new();
                     try
                     {
-                        changes = buy.HighestBidAmount < 0 ? new() : await profitChangeService.GetChanges(buy, sell).ConfigureAwait(false);
+                        // The rod credit covers the part. Its unrelated standalone sale cannot establish item changes.
+                        changes = buy.HighestBidAmount < 0 ? new() : await profitChangeService.GetChanges(removedFromRod ? sell : buy, sell).ConfigureAwait(false);
                         if (buy.AuctioneerId == null)
                             logger.LogInformation($"trade changes retrieved  {item.buy.ItemTag}");
                         if (buy.HighestBidAmount >= 0 && buy.End > sell.End - TimeSpan.FromDays(14))
@@ -491,7 +483,20 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                         logger.LogError(e, "Could not load profit changes");
                         throw;
                     }
-                    var profit = (long)(item.sell.HighestBidAmount - buy?.HighestBidAmount ?? 0) + changes.Sum(c => c.Amount);
+                    if (changes.Any(c => c.PriceUnavailable))
+                        flags |= FlipFlags.UncertainCost;
+                    var unmeasured = buy.HighestBidAmount < 0 || flags.HasFlag(FlipFlags.UncertainCost);
+                    var grossProfit = sell.HighestBidAmount - buy.HighestBidAmount;
+                    if (!unmeasured && !removedFromRod)
+                        flipSumaryEventProducer?.Produce(new FlipSumaryEvent()
+                        {
+                            Flipper = sell.AuctioneerId,
+                            Buy = buy,
+                            Sell = sell,
+                            Finder = flipFound,
+                            Profit = (int)grossProfit,
+                        });
+                    var profit = grossProfit + changes.Sum(c => c.Amount);
                     if (unmeasured || sell.End - buy.End > TimeSpan.FromDays(14))
                         profit = 0; // Unknown and uncertain costs are flagged; older outcomes are not counted as flips.
                     var name = GetDisplayName(buy, sell);
@@ -681,7 +686,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 var credit = await FindRodCredit(sale, token);
                 if (credit?.Rod.PurchaseAuctionId != rod.PurchaseAuctionId || !await ClaimRodCredit(credit, sale))
                     continue;
-                ApplyRodCredit(part, credit);
+                ApplyRodCredit(part, credit, sold);
                 await flipStorageService.SaveFlip(part);
             }
         }
@@ -699,7 +704,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 && string.Equals(held, part.ItemTag, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void ApplyRodCredit(PastFlip part, RodCredit credit)
+        private static void ApplyRodCredit(PastFlip part, RodCredit credit, SaveAuction sold)
         {
             part.PurchaseAuctionId = credit.Rod.PurchaseAuctionId;
             part.PurchaseCost = credit.Amount;
@@ -707,12 +712,21 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             part.TargetPrice = 0;
             part.FinderType = LowPricedAuction.FinderType.UNKOWN;
             part.Flags &= ~FlipFlags.DifferentBuyer;
+            // Keep sale fees and any unexplained legacy flag. Replace standalone comparisons with sale warnings.
+            var changes = part.ProfitChanges?.ToList() ?? [];
+            if (changes.RemoveAll(c => c.Label != "ah tax" && !c.Label.StartsWith("Listing attempt ")) > 0)
+                part.Flags &= ~FlipFlags.UncertainCost;
+            changes.AddRange(ProfitChangeService.GetValuationWarnings(sold));
+            if (changes.Any(c => c.PriceUnavailable))
+                part.Flags |= FlipFlags.UncertainCost;
+            part.SerialisedProfitChanges = null;
+            part.ProfitChanges = changes;
             part.Profit = GetPartProfit(part);
         }
 
         private static long GetPartProfit(PastFlip part)
         {
-            return part.SellTime - part.PurchaseTime > RodCreditWindow
+            return part.Flags.HasFlag(FlipFlags.UncertainCost) || part.SellTime - part.PurchaseTime > RodCreditWindow
                 ? 0
                 : part.SellPrice - part.PurchaseCost + (part.ProfitChanges?.Sum(c => c.Amount) ?? 0);
         }
@@ -1266,7 +1280,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 var purchases = await playerApi.ApiPlayerPlayerUuidBidsGetAsync(item.Key.AuctioneerId, 0, query);
                 if (logMore)
                     logger.LogInformation($"Found {purchases.Count} purchases for {item.Key.AuctioneerId} {item.Key.Tag}");
-                Api.Client.Model.BidResult previousAuction = null;
+                (Api.Client.Model.BidResult Bid, ApiSaveAuction Auction)? previousAuction = null;
                 foreach (var purchase in purchases.OrderByDescending(p => p.End).Where(p => p.End < item.First().End))
                 {
                     var buyResp = await GetAuction(purchase.AuctionId, null, token).ConfigureAwait(false);
@@ -1292,28 +1306,32 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     var profit = sell.HighestBidAmount - buyPrice;
                     profit += tax.Amount;
                     // a later purchase only belongs to this sale when this purchase alone can't fill the sold stack
-                    if (previousAuction != null && sell.Count > buyResp.Count)
+                    if (previousAuction is { } previous && sell.Count > buyResp.Count)
                     {
-                        profit -= previousAuction.HighestBid;
-                        var purchaseCost = new PastFlip.ProfitChange($"Item purchase (combined stack)", -previousAuction.HighestBid)
+                        profit -= previous.Bid.HighestBid;
+                        var purchaseCost = new PastFlip.ProfitChange($"Item purchase (combined stack)", -previous.Bid.HighestBid)
                         {
-                            ContextItemId = AuctionService.Instance.GetId(previousAuction.AuctionId)
+                            ContextItemId = AuctionService.Instance.GetId(previous.Bid.AuctionId)
                         };
                         changes.Add(purchaseCost);
+                        changes.AddRange(ProfitChangeService.GetValuationWarnings(previous.Auction));
                     }
                     else if (sell.Count > buyResp.Count)
                     {
                         // has sold multiple purchases in one auction
-                        previousAuction = purchase;
+                        previousAuction = (purchase, buyResp);
                         continue;
                     }
                     if (await IsRemovedDrillPart(purchase, sell))
                         return;
 
-                    if (sell.End - buyResp.End > TimeSpan.FromDays(14))
-                        profit = 0; // Unknown cost is flagged; older outcomes are not counted as flips.
+                    changes.AddRange(ProfitChangeService.GetValuationWarnings(buyResp, sell));
+                    var uncertain = changes.Any(c => c.PriceUnavailable);
+                    if (uncertain || sell.End - buyResp.End > TimeSpan.FromDays(14))
+                        profit = 0;
                     var flip = new PastFlip()
                     {
+                        Flags = uncertain ? FlipFlags.UncertainCost : FlipFlags.None,
                         Flipper = Guid.Parse(sell.AuctioneerId),
                         ItemName = sell.ItemName,
                         ItemTag = sell.Tag,
@@ -1391,7 +1409,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 {
 
                     var buyResp = await auctionsApi.ApiAuctionAuctionUuidGetWithHttpInfoAsync(uuid, 0, token).ConfigureAwait(false);
-                    var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(buyResp.RawContent);
+                    var buy = auctionJson.Read(buyResp.RawContent);
                     if (buy == null)
                         throw new Exception($"could not load buy {uuid} {buyResp.StatusCode} Content: {buyResp.RawContent}");
                     return buy;
@@ -1504,4 +1522,3 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         public SaveAuction Buy { get; internal set; }
         public Flip Finder { get; internal set; }
     }
-}

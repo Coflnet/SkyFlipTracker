@@ -20,8 +20,8 @@ public static class PurchaseReportBuilder
         report.AuctionPurchaseCount = auction.Count;
         report.TradeCount = entries.Count - auction.Count;
         report.OtherBuyerCount = entries.Count(e => e.BoughtByOtherAccount);
-        report.ProfitViaTrade = entries.Where(e => e.ViaTrade).Sum(e => e.Profit ?? 0);
-        report.TotalProfit = entries.Sum(e => e.Profit ?? 0);
+        report.ProfitViaTrade = entries.Where(e => e.ViaTrade).Sum(MeasuredProfit);
+        report.TotalProfit = entries.Sum(MeasuredProfit);
         if (auction.Count == 0)
             return report;
         report.FoundPct = Pct(auction.Count(e => e.Found), auction.Count);
@@ -30,11 +30,14 @@ public static class PurchaseReportBuilder
         report.MedianSendLeadSeconds = Median(auction.Where(e => e.SendLeadSeconds != null).Select(e => e.SendLeadSeconds.Value));
         report.ByFinder = auction.Where(e => e.Finders.Count > 0).GroupBy(e => e.Finders[0]).ToDictionary(g => g.Key, g => g.Count());
         report.ByVerdict = auction.GroupBy(e => e.Verdict.ToString()).ToDictionary(g => g.Key, g => g.Count());
-        report.ProfitNotFound = auction.Where(e => e.Verdict == FunnelVerdict.NotFound).Sum(e => e.Profit ?? 0);
+        report.ProfitNotFound = auction.Where(e => e.Verdict == FunnelVerdict.NotFound).Sum(MeasuredProfit);
         report.ProfitFoundNotReceived = auction.Where(e => e.Verdict is FunnelVerdict.FoundNotSent or FunnelVerdict.SentAfterSold
-            or FunnelVerdict.SentNotClicked or FunnelVerdict.ClickedNotBought).Sum(e => e.Profit ?? 0);
+            or FunnelVerdict.SentNotClicked or FunnelVerdict.ClickedNotBought).Sum(MeasuredProfit);
         return report;
     }
+
+    private static long MeasuredProfit(PurchaseFunnelEntry entry)
+        => entry.Flags.Contains(nameof(FlipFlags.UncertainCost)) ? 0 : entry.Profit ?? 0;
 
     /// <summary>
     /// Classifies one purchase entry. Trades get no funnel. The buyer set is the player's accounts plus the account

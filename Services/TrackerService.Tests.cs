@@ -52,6 +52,66 @@ public class TrackerServiceTests
         buy.Enchantments[0].Level.Should().Be(5);
     }
 
+    [TestCase("None")]
+    [TestCase("marshy")]
+    [TestCase("lively")]
+    [TestCase("slimy")]
+    public void DecemberAuctionValuesKeepTheirIdentity(string reforge)
+    {
+        var json = $$"""{"reforge":"{{reforge}}","enchantments":[{"type":"butcher","level":4}]}""";
+        var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(json);
+        buy.Reforge.ToString().Should().Be(reforge);
+        buy.Enchantments.Single().Type.ToString().Should().Be("butcher");
+    }
+
+    [TestCase("""{"enchantments":[{}]}""")]
+    [TestCase("""{"reforge":null,"tier":null,"category":null,"enchantments":[{"type":null}]}""")]
+    public void MissingAuctionEnumsKeepCoreDefaults(string json)
+    {
+        var logger = new CapturingLogger<TrackerService>();
+        var buy = new AuctionJson(logger).Read(json);
+
+        buy.Reforge.Should().Be(ItemReferences.Reforge.None);
+        buy.Tier.Should().Be(Tier.UNKNOWN);
+        buy.Category.Should().Be(Category.UNKNOWN);
+        buy.Enchantments.Single().Type.Should().Be(Enchantment.EnchantmentType.unknown);
+        logger.Entries.Should().BeEmpty();
+    }
+
+    [Test]
+    public void UnknownAuctionEnumsWarnOnceAndKeepOtherFields()
+    {
+        var logger = new CapturingLogger<TrackerService>();
+        var reader = new AuctionJson(logger);
+        const string json = """
+            {"reforge":"future","category":"future","tier":"rare","enchantments":[{"type":"future","level":4},{"type":"growth","level":5}]}
+            """;
+        reader.Read(json);
+        var buy = reader.Read(json);
+
+        buy.Reforge.Should().Be(ItemReferences.Reforge.Unknown);
+        buy.Category.Should().Be(Category.UNKNOWN);
+        buy.Tier.Should().Be(Tier.RARE);
+        buy.Enchantments.Select(e => e.Type).Should().Equal(Enchantment.EnchantmentType.unknown, Enchantment.EnchantmentType.growth);
+        buy.Enchantments[0].Level.Should().Be(4);
+        logger.Entries.Should().HaveCount(3);
+        reader.Read("""{"reforge":9999}""").Reforge.Should().Be(ItemReferences.Reforge.Unknown);
+        Assert.Throws<JsonReaderException>(() => reader.Read("""{"count":"invalid"}"""));
+    }
+
+    [Test]
+    public void UnknownAuctionWarningsAreBoundedPerEnum()
+    {
+        var logger = new CapturingLogger<TrackerService>();
+        var reader = new AuctionJson(logger);
+        for (var i = 0; i < 100; i++)
+            reader.Read($$"""{"reforge":"future{{i}}"}""").Reforge.Should().Be(ItemReferences.Reforge.Unknown);
+
+        logger.Entries.Should().HaveCount(32);
+        reader.Read("""{"tier":"future"}""").Tier.Should().Be(Tier.UNKNOWN);
+        logger.Entries.Should().HaveCount(33);
+    }
+
     /// <summary>
     /// Verifies that unavailable estimates fall back across every item in a multi-item trade.
     /// </summary>
@@ -406,6 +466,31 @@ public class TrackerServiceTests
         flip.Flags.Should().NotHaveFlag(FlipFlags.DifferentBuyer);
     }
 
+    [TestCase(true, false)]
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    [TestCase(false, true)]
+    public async Task RodCreditDiscardsOnlyStandalonePurchaseWarnings(bool rodFirst, bool unknownSaleReforge)
+    {
+        var saved = new List<PastFlip>();
+        var sale = RodPartSell();
+        if (unknownSaleReforge)
+            sale.Reforge = ItemReferences.Reforge.Unknown;
+        var faults = new RodPartFaults(UnknownPurchaseTier: true, PartSale: sale);
+        var tracker = RodPartTracker(saved, rodFirst ? [RodFlip(RodPurchase)] : [], faults, (RodPurchase, LinkedRodNbt));
+
+        await tracker.IndexCassandra([sale]);
+        if (!rodFirst)
+            await tracker.IndexCassandra([RodSell()]);
+
+        var part = saved.Last(f => f.ItemTag == sale.Tag);
+        part.PurchaseCost.Should().Be(3_375_020);
+        part.Profit.Should().Be(unknownSaleReforge ? 0 : -60_881);
+        part.Flags.Should().Be(unknownSaleReforge ? FlipFlags.UncertainCost : FlipFlags.None);
+        part.ProfitChanges.Should().NotContain(c => c.Label.Contains("Unknown rarity"));
+        part.ProfitChanges.Any(c => c.Label.Contains("Unknown reforge")).Should().Be(unknownSaleReforge);
+    }
+
     /// <summary>
     /// Two rods without a part uuid could both have held the sinker, so the recorded sale keeps pricing it.
     /// </summary>
@@ -425,15 +510,17 @@ public class TrackerServiceTests
     /// <summary>
     /// The sinker sold before the rod: storing the rod flip replaces the part's ghost purchase.
     /// </summary>
-    [Test]
-    public async Task RemovedRodPartSoldBeforeRodIsRepriced()
+    [TestCase(FlipFlags.DifferentBuyer, -60_881L)]
+    [TestCase(FlipFlags.DifferentBuyer | FlipFlags.UncertainCost, 0L)]
+    public async Task RemovedRodPartSoldBeforeRodIsRepriced(FlipFlags flags, long expectedProfit)
     {
         var savedFlips = new List<PastFlip>();
         var ghost = new PastFlip
         {
-            Flipper = Guid.Parse(RodPartOwner), ItemTag = "STINGY_SINKER", Uid = 7, Flags = FlipFlags.DifferentBuyer,
+            Flipper = Guid.Parse(RodPartOwner), ItemTag = "STINGY_SINKER", Uid = 7, Flags = flags,
             PurchaseAuctionId = Guid.Parse(StandalonePartSale), PurchaseCost = 3_900_000, PurchaseTime = RodPartSoldAt.AddDays(-2),
-            SellAuctionId = Guid.Parse(RodPartSell().Uuid), SellPrice = 3_382_998, SellTime = RodPartSoldAt, Profit = -585_861,
+            SellAuctionId = Guid.Parse(RodPartSell().Uuid), SellPrice = 3_382_998, SellTime = RodPartSoldAt,
+            Profit = flags.HasFlag(FlipFlags.UncertainCost) ? 0 : -585_861,
             ProfitChanges = new List<PastFlip.ProfitChange> { new("ah tax", -68_859) }
         };
         var tracker = RodPartTracker(savedFlips, new[] { ghost }, (RodPurchase, LinkedRodNbt));
@@ -443,8 +530,8 @@ public class TrackerServiceTests
         var part = savedFlips.Should().ContainSingle(f => f.ItemTag == "STINGY_SINKER").Subject;
         part.PurchaseCost.Should().Be(3_375_020);
         part.PurchaseAuctionId.Should().Be(Guid.Parse(RodPurchase));
-        part.Profit.Should().Be(3_382_998 - 3_375_020 - 68_859);
-        part.Flags.Should().NotHaveFlag(FlipFlags.DifferentBuyer);
+        part.Profit.Should().Be(expectedProfit);
+        part.Flags.Should().Be(flags & ~FlipFlags.DifferentBuyer);
     }
 
     /// <summary>
@@ -579,7 +666,8 @@ public class TrackerServiceTests
         claim.SerialConsistencyLevel.Should().Be(global::Cassandra.ConsistencyLevel.Serial);
     }
 
-    private sealed record RodPartFaults(bool StaleReads = false, Action BeforeSave = null, Action BeforeClaim = null, List<global::Cassandra.SimpleStatement> Statements = null);
+    private sealed record RodPartFaults(bool StaleReads = false, Action BeforeSave = null, Action BeforeClaim = null,
+        List<global::Cassandra.SimpleStatement> Statements = null, bool UnknownPurchaseTier = false, SaveAuction PartSale = null);
     private const string UnlinkedRodNbt = """{"uid":"aaaaaaaaaaaa","sinker.part":"stingy_sinker"}""";
 
     private static SaveAuction SecondRodPartSell()
@@ -664,9 +752,9 @@ public class TrackerServiceTests
                 (IEnumerable<PastFlip>)(faults.StaleReads ? staleSnapshot : stored.Values).Where(f => f.SellTime >= start && f.SellTime <= end).ToList());
         var changes = new Mock<ProfitChangeService>(null, null, null, null, null, null, null, null, null);
         changes.Setup(x => x.GetChanges(It.IsAny<SaveAuction>(), It.IsAny<SaveAuction>()))
-            .ReturnsAsync((SaveAuction _, SaveAuction sold) => sold.Tag == "ROD_OF_THE_SEA"
+            .ReturnsAsync((SaveAuction buy, SaveAuction sold) => sold.Tag == "ROD_OF_THE_SEA"
                 ? new List<PastFlip.ProfitChange> { new("stingy_sinker sinker.part removed", 3_375_020) }
-                : new List<PastFlip.ProfitChange> { new("ah tax", -68_859) });
+                : [new("ah tax", -68_859), .. ProfitChangeService.GetValuationWarnings(buy, sold)]);
         var transactions = new Mock<PlayerState.Client.Api.ITransactionApi>();
         transactions.Setup(x => x.TransactionUuidItemIdPostAsync(It.IsAny<List<Guid>>(), It.IsAny<int>(), It.IsAny<System.Threading.CancellationToken>()))
             .ReturnsAsync(new Dictionary<string, List<long>>());
@@ -682,8 +770,9 @@ public class TrackerServiceTests
                     { SecondPartUid, new() { lastSale } },
                     { "aaaaaaaaaaaa", new() { new(seller: "50000000000000000000000000000005", uuid: RodPurchase, buyer: RodPartOwner, itemTag: "ROD_OF_THE_SEA", highestBid: 40_000_000, timestamp: RodPartSoldAt.AddHours(-1)) } }
                 }));
-        SetupRawAuction(auctions, RodPartSell().Uuid, JsonConvert.SerializeObject(new { uuid = RodPartSell().Uuid, tag = "STINGY_SINKER", flatNbt = RodPartSell().FlatenedNBT }));
-        SetupRawAuction(auctions, StandalonePartSale, """{"uuid":"PART","tag":"STINGY_SINKER","itemName":"Stingy Sinker","end":"2026-11-19T16:30:00","auctioneerId":"20000000000000000000000000000002","highestBidAmount":3900000,"bids":[{"bidder":"40000000000000000000000000000004","amount":3900000,"timestamp":"2026-11-19T16:30:00"}],"tier":"EPIC","bin":true,"flatNbt":{"uid":"7e3a645e0ff6"}}""".Replace("PART", StandalonePartSale));
+        var partSale = faults.PartSale ?? RodPartSell();
+        SetupRawAuction(auctions, partSale.Uuid, JsonConvert.SerializeObject(new { partSale.Uuid, partSale.Tag, partSale.Tier, partSale.Reforge, flatNbt = partSale.FlatenedNBT }));
+        SetupRawAuction(auctions, StandalonePartSale, """{"uuid":"PART","tag":"STINGY_SINKER","itemName":"Stingy Sinker","end":"2026-11-19T16:30:00","auctioneerId":"20000000000000000000000000000002","highestBidAmount":3900000,"bids":[{"bidder":"40000000000000000000000000000004","amount":3900000,"timestamp":"2026-11-19T16:30:00"}],"tier":"EPIC","bin":true,"flatNbt":{"uid":"7e3a645e0ff6"}}""".Replace("PART", StandalonePartSale).Replace("EPIC", faults.UnknownPurchaseTier ? "9999" : "EPIC"));
         foreach (var (uuid, flatNbt) in rods)
             SetupRawAuction(auctions, uuid, """{"uuid":"RODID","tag":"ROD_OF_THE_SEA","itemName":"Pitchin Rod of the Sea","end":"2026-11-21T15:30:00","auctioneerId":"50000000000000000000000000000005","highestBidAmount":40000000,"bids":[{"bidder":"10000000000000000000000000000001","amount":40000000,"timestamp":"2026-11-21T15:30:00"}],"tier":"MYTHIC","bin":true,"flatNbt":NBT}""".Replace("RODID", uuid).Replace("NBT", flatNbt));
         return new TrackerService(null, NullLogger<TrackerService>.Instance, auctions.Object, null, null,
@@ -731,6 +820,29 @@ public class TrackerServiceTests
     [Test]
     public async Task FullStackPurchaseIsNotCombinedWithLaterSmallerPurchase()
     {
+        var flip = await IndexGoldenGifts();
+
+        flip.ProfitChanges.Should().NotContain(c => c.Label == "Item purchase (combined stack)");
+        flip.Profit.Should().Be(14_700_000 - 11_000_000 - 442_200);
+        flip.Flags.Should().Be(FlipFlags.None);
+    }
+
+    [TestCase("rarity")]
+    [TestCase("reforge")]
+    [TestCase("enchantment")]
+    [TestCase("rarity", true)]
+    public async Task NoUidUnknownValuationExcludesProfit(string field, bool combined = false)
+    {
+        var flip = await IndexGoldenGifts(field, combined);
+
+        flip.PurchaseCost.Should().Be(11_000_000);
+        flip.Flags.Should().HaveFlag(FlipFlags.UncertainCost);
+        flip.Profit.Should().Be(0);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("price unavailable") && c.Label.Contains("Unknown " + field));
+    }
+
+    private static async Task<PastFlip> IndexGoldenGifts(string unknown = null, bool combined = false)
+    {
         const string owner = "10000000000000000000000000000001";
         const string sixStackPurchase = "d97ed449e08d4208a86ed466fd180b04";
         const string laterThreeStackPurchase = "43843532a2814f69bd8cfd64863345b4";
@@ -754,6 +866,10 @@ public class TrackerServiceTests
             Bids = new() { new() { Bidder = "30000000000000000000000000000003", Amount = 14_700_000, Timestamp = At(19, 16, 12, 43) } },
             FlatenedNBT = new()
         };
+        if (unknown == "reforge")
+            sell.Reforge = (ItemReferences.Reforge)9999;
+        if (unknown == "enchantment")
+            sell.Enchantments = [new((Enchantment.EnchantmentType)9999, 1)];
         var purchases = new List<Api.Client.Model.BidResult>
         {
             new(auctionId: laterThreeStackPurchase, itemName: "Golden Gift", tag: "GOLD_GIFT", highestBid: 4_000_000, end: At(19, 15, 33, 56), bin: true),
@@ -764,8 +880,10 @@ public class TrackerServiceTests
         players.Setup(x => x.ApiPlayerPlayerUuidBidsGetAsync(owner, It.IsAny<int?>(), It.IsAny<Dictionary<string, string>>(), It.IsAny<int>(), It.IsAny<System.Threading.CancellationToken>()))
             .ReturnsAsync(purchases);
         var auctions = new Mock<Api.Client.Api.IAuctionsApi>();
-        SetupGoldGiftPurchase(auctions, sixStackPurchase, 6, 11_000_000, At(19, 15, 5, 55), At(19, 15, 6, 56));
-        SetupGoldGiftPurchase(auctions, laterThreeStackPurchase, 3, 4_000_000, At(19, 15, 32, 38), At(19, 15, 33, 56));
+        SetupGoldGiftPurchase(auctions, sixStackPurchase, combined ? 3 : 6, 11_000_000, At(19, 15, 5, 55), At(19, 15, 6, 56),
+            unknown == "rarity" && !combined ? "future" : "SPECIAL");
+        SetupGoldGiftPurchase(auctions, laterThreeStackPurchase, 3, 4_000_000, At(19, 15, 32, 38), At(19, 15, 33, 56),
+            combined ? "future" : "SPECIAL");
         var savedFlips = new List<PastFlip>();
         var storage = new Mock<FlipStorageService>(null, null, null);
         storage.Setup(x => x.SaveFlip(It.IsAny<PastFlip>())).Callback<PastFlip>(savedFlips.Add).Returns(Task.CompletedTask);
@@ -782,11 +900,10 @@ public class TrackerServiceTests
 
         var flip = savedFlips.Should().ContainSingle().Subject;
         flip.PurchaseAuctionId.Should().Be(Guid.Parse(sixStackPurchase));
-        flip.ProfitChanges.Should().NotContain(c => c.Label == "Item purchase (combined stack)");
-        flip.Profit.Should().Be(14_700_000 - 11_000_000 - 442_200);
+        return flip;
     }
 
-    private static void SetupGoldGiftPurchase(Mock<Api.Client.Api.IAuctionsApi> auctions, string uuid, int count, long price, DateTime start, DateTime end)
+    private static void SetupGoldGiftPurchase(Mock<Api.Client.Api.IAuctionsApi> auctions, string uuid, int count, long price, DateTime start, DateTime end, string tier)
     {
         var json = JsonConvert.SerializeObject(new
         {
@@ -800,7 +917,7 @@ public class TrackerServiceTests
             auctioneerId = "20000000000000000000000000000002",
             bids = new[] { new { bidder = "10000000000000000000000000000001", amount = price, timestamp = end } },
             reforge = "None",
-            tier = "SPECIAL",
+            tier,
             bin = true,
             flatNbt = new Dictionary<string, string>()
         });

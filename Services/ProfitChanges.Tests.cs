@@ -1,5 +1,6 @@
 using Coflnet.Sky.Api.Client.Model;
 using System.Globalization;
+using Coflnet.Sky.SkyAuctionTracker.Models;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging.Abstractions;
 using Coflnet.Sky.Api.Client.Api;
@@ -10,6 +11,7 @@ using Newtonsoft.Json;
 using Coflnet.Sky.Core.Services;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using Enchant = Coflnet.Sky.Core.Enchantment.EnchantmentType;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
@@ -122,30 +124,16 @@ public class ProfitChangeTests
     }
 
     [Test]
-    public async Task PetWithoutKatCostEntryDoesNotThrow()
+    public async Task PetWithoutKatCostEntryReturnsUnavailableAdjustment()
     {
-        var buy = new Core.SaveAuction()
-        {
-            Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_NOT_IN_KAT_DATA",
-            HighestBidAmount = 1000,
-            FlatenedNBT = new(),
-            Tier = Core.Tier.RARE
-        };
-        var sell = new Core.SaveAuction()
-        {
-            Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_NOT_IN_KAT_DATA",
-            HighestBidAmount = 1000,
-            FlatenedNBT = new(),
-            Tier = Core.Tier.EPIC
-        };
+        var buy = CreateAuction("PET_NOT_IN_KAT_DATA", tier: Core.Tier.RARE);
+        var sell = CreateAuction(buy.Tag, tier: Core.Tier.EPIC);
         katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(KatResponse());
         katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>());
 
         var changes = await service.GetChanges(buy, sell);
 
-        changes.Any(c => c.Label.StartsWith("Kat")).Should().BeFalse(JsonConvert.SerializeObject(changes));
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains("EPIC"));
     }
 
     [TestCase("PET_SKIN_BLACK_CAT_CATGIRL", false)]
@@ -314,6 +302,677 @@ public class ProfitChangeTests
         Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(-800));
     }
 
+    [TestCase("PET_RABBIT", "RAW_RABBIT", "RABBIT", 512 * 100 + 256 + 256)]
+    [TestCase("PET_PIGMAN", "ENCHANTED_RAW_PORKCHOP", "ENCHANTED_PORK", 16 * 100)]
+    [TestCase("PET_OCELOT", "JUNGLE_WOOD", "LOG:3", 512 * 100)]
+    public async Task HistoricalKatRecipePricesCanonicalMaterial(string pet, string alias, string tag, int expectedCost)
+    {
+        var buy = CreateAuction(pet, "[Lvl 1] Pet", tier: Core.Tier.COMMON);
+        var sell = CreateAuction(pet, "[Lvl 1] Pet", tier: Core.Tier.UNCOMMON);
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1 }); // Rabbit hide and foot
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(alias, null, 0, default))
+            .ThrowsAsync(new Coflnet.Sky.Api.Client.Client.ApiException(404, "{\"slug\":\"item_not_found\"}"));
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(tag, null, 0, default))
+            .ReturnsAsync(() => new() { Median = 100 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label.StartsWith("Kat materials for")).Amount, Is.EqualTo(-expectedCost));
+    }
+
+    [TestCase(7, 5000)]
+    [TestCase(9, 5000)]
+    [TestCase(9, 0)]
+    public async Task BeeRareUpgradeRequiresOneMediumHoneyDipperAndNoCoins(int day, long price)
+    {
+        var buy = CreateAuction("PET_BEE", "[Lvl 1] Bee", tier: Core.Tier.UNCOMMON);
+        var sell = CreateAuction("PET_BEE", "[Lvl 1] Bee", tier: Core.Tier.RARE);
+        sell.End = new DateTime(2026, 12, day, 0, 0, 0, DateTimeKind.Utc);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(KatResponse(sell.Tag));
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("MEDIUM_HONEY_DIPPER", null, 0, default))
+            .ReturnsAsync(() => new() { Median = price });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        var material = changes.Single(c => c.Label.StartsWith("Kat materials for RARE"));
+        Assert.That(material.Amount, Is.EqualTo(-price));
+        Assert.That(material.PriceUnavailable, Is.EqualTo(price == 0));
+        Assert.That(changes.Where(c => c.Label.StartsWith("Kat cost")).Sum(c => c.Amount), Is.Zero);
+    }
+
+    [TestCase(21, "ENCHANTED_COAL_BLOCK", -9_000, -149_550)]
+    [TestCase(22, "LARGE_HONEY_DIPPER", -1_000, 0)]
+    public async Task BeeRecipeChangesOnJuly22Sale(int day, string material, long amount, long fee)
+    {
+        var buy = CreateAuction("PET_BEE", "[Lvl 1] Bee", tier: Core.Tier.RARE);
+        var sell = CreateAuction(buy.Tag, buy.ItemName, tier: Core.Tier.EPIC);
+        sell.End = new DateTime(2026, 7, day, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(material, null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().ContainSingle(c => c.Label == "Kat materials for EPIC" && c.Amount == amount);
+        changes.Should().ContainSingle(c => c.Label == "Kat cost for EPIC" && c.Amount == fee);
+    }
+
+    [TestCase(7, Core.Tier.UNCOMMON, Core.Tier.EPIC)]
+    [TestCase(7, Core.Tier.COMMON, Core.Tier.MYTHIC)]
+    [TestCase(9, Core.Tier.COMMON, Core.Tier.MYTHIC)]
+    public async Task BeeMultiStepUpgradeUsesUpdatedKatRecipes(int day, Core.Tier from, Core.Tier to)
+    {
+        var buy = CreateAuction("PET_BEE", "[Lvl 1] Bee", tier: from);
+        var sell = CreateAuction(buy.Tag, buy.ItemName, tier: to);
+        sell.End = new DateTime(2026, 12, day, 0, 0, 0, DateTimeKind.Utc);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(KatResponse(sell.Tag));
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+        var recipes = new (Core.Tier Tier, string Material)[]
+        {
+            (Core.Tier.UNCOMMON, "SMALL_HONEY_DIPPER"),
+            (Core.Tier.RARE, "MEDIUM_HONEY_DIPPER"),
+            (Core.Tier.EPIC, "LARGE_HONEY_DIPPER"),
+            (Core.Tier.LEGENDARY, "GIANT_HONEY_DIPPER"),
+            (Core.Tier.MYTHIC, "ROYAL_JELLY")
+        };
+
+        var changes = await service.GetChanges(buy, sell);
+
+        foreach (var (tier, material) in recipes.Where(r => r.Tier > from && r.Tier <= to))
+        {
+            changes.Should().ContainSingle(c => c.Label == $"Kat materials for {tier}" && c.Amount == -1_000);
+            pricesApi.Verify(p => p.ApiItemPriceItemTagGetAsync(material, null, 0, default), Times.Once);
+        }
+        changes.Should().NotContain(c => c.PriceUnavailable);
+        var coinFees = changes.Where(c => c.Label.StartsWith("Kat cost")).Sum(c => c.Amount);
+        coinFees.Should().Be(to == Core.Tier.MYTHIC ? -9_970_000 : 0);
+    }
+
+    [TestCase("missing")]
+    [TestCase("zero")]
+    [TestCase("error")]
+    public async Task WispUpgradeWithoutStonePriceReturnsUnavailableAdjustment(string response)
+    {
+        const string stone = "UPGRADE_STONE_FROST";
+        var buy = CreateAuction("PET_DROPLET_WISP", "[Lvl 1] Droplet Wisp", tier: Core.Tier.UNCOMMON);
+        var sell = CreateAuction("PET_FROST_WISP", "[Lvl 1] Frost Wisp", tier: Core.Tier.RARE);
+        var crafts = craftsApi.Setup(c => c.GetAllAsync(0, default));
+        if (response == "error")
+            crafts.ThrowsAsync(new InvalidOperationException("Crafts unavailable"));
+        else
+            crafts.ReturnsAsync(() => response == "zero" ? [new() { ItemId = stone, CraftCost = 0 }] : []);
+        MissingPrice(stone, emptySummary: true);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains(stone));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task SheepUpgradeUsesRarityRecoveredFromPetMetadata(bool onPurchase)
+    {
+        var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.EPIC);
+        var sell = CreateAuction(buy.Tag, buy.ItemName, tier: Core.Tier.LEGENDARY);
+        var incomplete = onPurchase ? buy : sell;
+        incomplete.FlatenedNBT["tier"] = incomplete.Tier.ToString();
+        incomplete.Tier = Core.Tier.UNKNOWN;
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().ContainSingle(c => c.Label == "Kat cost for LEGENDARY" && c.Amount == -49_850);
+        changes.Should().ContainSingle(c => c.Label == "Kat materials for LEGENDARY (x2)" && c.Amount == -64_000);
+        changes.Should().NotContain(c => c.PriceUnavailable);
+    }
+
+    [Test]
+    public async Task MissingKatRecipeExcludesProfit()
+    {
+        var sell = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", 13_000_000, Core.Tier.LEGENDARY);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult>());
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>());
+
+        var flip = await IndexAuction(sell);
+
+        flip.Profit.Should().Be(0);
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("LEGENDARY") && c.Label.Contains("price unavailable"));
+    }
+
+    [TestCase("PET_ENDERMITE", Core.Tier.COMMON, "END_STONE", "ENDER_STONE", 512, null)]
+    [TestCase("PET_SHEEP", Core.Tier.COMMON, "RAW_MUTTON", "MUTTON", 512, "WOOL")]
+    [TestCase("PET_SHEEP", Core.Tier.UNCOMMON, "MUTTON", "ENCHANTED_MUTTON", 8, "ENCHANTED_WOOL")]
+    [TestCase("PET_SHEEP", Core.Tier.RARE, "MUTTON", "ENCHANTED_MUTTON", 16, "ENCHANTED_WOOL")]
+    [TestCase("PET_SHEEP", Core.Tier.EPIC, "MUTTON", "ENCHANTED_MUTTON", 32, "ENCHANTED_WOOL")]
+    public async Task KatPricesCorrectEndermiteAndSheepMaterials(string pet, Core.Tier from, string legacyTag, string tag, int count, string wool)
+    {
+        var target = from + 1;
+        var buy = CreateAuction(pet, "[Lvl 1] Pet", tier: from);
+        var sell = CreateAuction(pet, "[Lvl 1] Pet", tier: target);
+        var recipe = new Crafts.Client.Model.KatUpgradeCost
+        {
+            BaseRarity = (Crafts.Client.Model.Tier)from, Material = legacyTag, Amount = count,
+            Material2 = wool, Amount2 = count
+        };
+        var offer = new KatUpgradeResult { CoreData = recipe, TargetRarity = (Crafts.Client.Model.Tier)target };
+        recipe.GetType().GetProperty(nameof(recipe.ItemTag)).SetValue(recipe, pet);
+        typeof(KatUpgradeResult).GetProperty(nameof(KatUpgradeResult.MaterialCost)).SetValue(offer, (wool == null ? 3d : 253d) * count);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult> { offer });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(legacyTag, null, 0, default)).ReturnsAsync(() => new() { Median = 3 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(tag, null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+        if (wool != null)
+            pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(wool, null, 0, default)).ReturnsAsync(() => new() { Median = 250 });
+        var expected = -(wool == null ? 100L : 350L) * count;
+        var label = $"Kat materials for {target}";
+
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        var historicalChanges = await service.GetChanges(buy, sell);
+        sell.End = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
+        var currentChanges = await service.GetChanges(buy, sell);
+        Assert.Multiple(() =>
+        {
+            Assert.That(historicalChanges.Single(c => c.Label.StartsWith(label)).Amount, Is.EqualTo(expected), "Historical recipe");
+            Assert.That(currentChanges.Single(c => c.Label.StartsWith(label)).Amount, Is.EqualTo(expected), "Live offer");
+        });
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task MissingMarketPriceUsesAvailableCraftCost(bool itemNotFound)
+    {
+        var factory = new PriceProviderFactory(playerapi.Object, pricesApi.Object, craftsApi.Object, auctionsApi.Object,
+            bazaarApi.Object, NullLogger<PriceProviderFactory>.Instance);
+        if (itemNotFound)
+            MissingPrice("MUTTON");
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "MUTTON", CraftCost = 25.75 } });
+
+        var cost = await factory.Create(new Core.SaveAuction()).CostOf("MUTTON", "Kat materials", 16);
+
+        Assert.That(cost.Amount, Is.EqualTo(-412));
+        Assert.That(cost.Label, Is.EqualTo("Kat materials"));
+    }
+
+    private void MissingPrice(string tag, bool emptySummary = false)
+    {
+        var request = pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(tag, It.IsAny<Dictionary<string, string>>(), 0, default));
+        if (emptySummary)
+            request.ReturnsAsync(() => new() { Median = 0 });
+        else
+            request.ThrowsAsync(new Api.Client.Client.ApiException(404, "item_not_found"));
+    }
+
+    [Test]
+    public async Task ZeroQuantitySkipsPriceLookups()
+    {
+        var provider = new PriceProvider(playerapi.Object, pricesApi.Object, new(), auctionsApi.Object, craftsApi.Object,
+            new(), NullLogger.Instance);
+
+        var change = await provider.CostOf("ESSENCE_WITHER", "Star upgrade", 0);
+
+        change.PriceUnavailable.Should().BeFalse();
+        change.Amount.Should().Be(0);
+        playerapi.VerifyNoOtherCalls();
+        pricesApi.VerifyNoOtherCalls();
+        craftsApi.VerifyNoOtherCalls();
+    }
+
+    [TestCase("MUTTON", true)]
+    [TestCase("ENCHANTMENT_SHARPNESS_3", false)]
+    public async Task EmptyMarketFallbacksDoNotPriceItemsAtZero(string item, bool cached)
+    {
+        MissingPrice(item, emptySummary: true);
+        MissingPrice("ENCHANTMENT_SHARPNESS_1", emptySummary: true);
+        var provider = new PriceProvider(playerapi.Object, pricesApi.Object, new(), auctionsApi.Object, craftsApi.Object,
+            cached ? new() { [item] = 0 } : new(), NullLogger.Instance);
+
+        var cost = await provider.CostOf(item, "Materials");
+
+        Assert.That(cost.PriceUnavailable, Is.True);
+    }
+
+    [Test]
+    public async Task EmptyMarketWithFiltersRetriesWithoutFilters()
+    {
+        MissingPrice("RUNE_HEARTSPLOSION", emptySummary: true);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("RUNE_HEARTSPLOSION", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 123 });
+        var provider = new PriceProvider(playerapi.Object, pricesApi.Object, new(), auctionsApi.Object, craftsApi.Object,
+            new(), NullLogger.Instance);
+
+        var cost = await provider.CostOf("RUNE_HEARTSPLOSION", "Rune", filters: new() { ["RUNE_HEARTSPLOSION"] = "1" });
+
+        Assert.That(cost.Amount, Is.EqualTo(-123));
+    }
+
+    [TestCase("future", 0, Models.FlipFlags.UncertainCost)]
+    [TestCase("EPIC", 2_608_800, Models.FlipFlags.None)]
+    public async Task GiftTalismanChecksPurchaseRarity(string tier, long profit, Models.FlipFlags flags)
+    {
+        var sell = CreateAuction("PURPLE_GIFT_TALISMAN", highestBidAmount: 13_000_000);
+
+        var flip = await IndexAuction(sell, buyTier: tier);
+
+        flip.Profit.Should().Be(profit);
+        flip.Flags.Should().Be(flags);
+        flip.ProfitChanges.Any(c => c.Label.Contains("Unknown rarity")).Should().Be(flags == Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label == "ah tax" && c.Amount == -391_200);
+    }
+
+    [TestCase("PURPLE_GIFT_TALISMAN")]
+    [TestCase(null)]
+    public async Task SkippedUpgradesStillCheckPurchaseAndSale(string tag)
+    {
+        var buy = CreateAuction(tag);
+        buy.Reforge = Core.ItemReferences.Reforge.Unknown;
+        var sell = CreateAuction(tag);
+        sell.Enchantments.Add(new(Enchant.unknown, 1));
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains("Unknown reforge"));
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains("Unknown enchantment"));
+    }
+
+    [TestCase("future", "None", "EPIC", "Unknown reforge")]
+    [TestCase("None", "future", "EPIC", "Unknown reforge")]
+    [TestCase("None", "None", "future", "Unknown rarity")]
+    [TestCase("None", "lively", "EPIC", "LIVING_ALLOY")]
+    public async Task UnavailableUpgradeKeepsPurchaseAndExcludesProfit(string buyReforge, string sellReforge, string tier, string warning)
+    {
+        MissingPrice("LIVING_ALLOY");
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "LIVING_ALLOY", CraftCost = 0 } });
+        var sell = new AuctionJson(NullLogger.Instance).Read($$"""
+            {"reforge":"{{sellReforge}}","tier":"{{tier}}","tag":"ROD_OF_LEGENDS","itemName":"Rod",
+             "highestBidAmount":13000000,"flatNbt":{"runic_kills":"10"} }
+            """);
+
+        var flip = await IndexAuction(sell, buyReforge);
+
+        flip.PurchaseCost.Should().Be(10_000_000);
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.Profit.Should().Be(0);
+        ProfitMetricProjection.MeasuredProfit(flip).Should().Be(0);
+        flip.ProfitChanges.Should().Contain(c => c.Label == "10 Runic mob kills" && c.Amount == -10_000);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains(warning) && c.Label.Contains("price unavailable"));
+        if (sellReforge == "lively")
+            flip.ProfitChanges.Single(c => c.Label.Contains(warning)).Amount.Should().Be(-25_000);
+    }
+
+    [TestCase("reforge")]
+    [TestCase("rarity")]
+    [TestCase("enchantment")]
+    public async Task UndefinedMessagePackEnumExcludesProfit(string field)
+    {
+        var sell = CreateAuction("ROD_OF_LEGENDS", highestBidAmount: 13_000_000);
+        if (field == "reforge")
+            sell.Reforge = (Core.ItemReferences.Reforge)9999;
+        if (field == "rarity")
+            sell.Tier = (Core.Tier)9999;
+        if (field == "enchantment")
+            sell.Enchantments.Add(new() { Type = (Core.Enchantment.EnchantmentType)9999, Level = 3 });
+        var bytes = Core.SerializerFactory.GetSerializer<Core.SaveAuction>().Serialize(sell, default);
+        var decoded = Core.SerializerFactory.GetDeserializer<Core.SaveAuction>().Deserialize(bytes, false, default);
+
+        var flip = await IndexAuction(decoded);
+
+        flip.Profit.Should().Be(0);
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("Unknown " + field) && c.Label.Contains("price unavailable"));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task AvailableCraftCostKeepsProfitMeasured(bool emptySummary)
+    {
+        MissingPrice("LIVING_ALLOY", emptySummary);
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "LIVING_ALLOY", CraftCost = 500_000 } });
+        var sell = CreateAuction("ROD_OF_LEGENDS", highestBidAmount: 13_000_000);
+        sell.Reforge = Core.ItemReferences.Reforge.lively;
+
+        var flip = await IndexAuction(sell);
+
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+        ProfitMetricProjection.MeasuredProfit(flip).Should().Be(3_000_000 - 525_000 - 391_200);
+    }
+
+    [TestCase(true, 100_000_000, -97_391_200)]
+    [TestCase(false, 100_000_000, -97_391_200)]
+    [TestCase(false, 0, 0)]
+    [TestCase(true, 0, 0)]
+    public async Task AddedChimeraRequiresBookPrice(bool nullList, long price, long profit)
+    {
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(Core.Enchantment.EnchantmentType.ultimate_chimera, 1));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+            price == 0 ? [] : [new("ENCHANTMENT_ULTIMATE_CHIMERA_1", price, sellPrice: price)]);
+
+        var flip = await IndexAuction(sell, buyEnchants: nullList ? null : []);
+
+        flip.Profit.Should().Be(profit);
+        flip.Flags.Should().Be(price == 0 ? Models.FlipFlags.UncertainCost : Models.FlipFlags.None);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("ultimate_chimera") && c.Amount == -price);
+    }
+
+    [TestCase(Enchant.sharpness, 5)]
+    [TestCase(Enchant.aiming, 5)]
+    [TestCase(Enchant.angler, 5)]
+    [TestCase(Enchant.arcane, 5)]
+    [TestCase(Enchant.blessing, 5)]
+    [TestCase(Enchant.caster, 5)]
+    [TestCase(Enchant.chance, 3)]
+    [TestCase(Enchant.dragon_hunter, 5)]
+    [TestCase(Enchant.fire_aspect, 2)]
+    [TestCase(Enchant.flame, 2)]
+    [TestCase(Enchant.frail, 5)]
+    [TestCase(Enchant.impaling, 5)]
+    [TestCase(Enchant.infinite_quiver, 5)]
+    [TestCase(Enchant.knockback, 2)]
+    [TestCase(Enchant.looting_new, 5)]
+    [TestCase(Enchant.luck_of_the_sea, 5)]
+    [TestCase(Enchant.lure, 5)]
+    [TestCase(Enchant.magmarizer, 5)]
+    [TestCase(Enchant.magnet, 5)]
+    [TestCase(Enchant.piercing, 1)]
+    [TestCase(Enchant.power, 5)]
+    [TestCase(Enchant.punch, 2)]
+    [TestCase(Enchant.rainbow, 1)]
+    [TestCase(Enchant.scavenger, 3)]
+    [TestCase(Enchant.smoldering, 5)]
+    [TestCase(Enchant.snipe, 3)]
+    [TestCase(Enchant.spiked_hook, 5)]
+    public async Task TableEnchantDoesNotRequireBookPrice(Enchant type, byte level)
+    {
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(type, level));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() => []);
+
+        var flip = await IndexAuction(sell);
+
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+        flip.Profit.Should().Be(2_608_800);
+    }
+
+    [TestCase(Enchant.angler, 5, "2019-07-01", 608_800)]
+    [TestCase(Enchant.blessing, 5, "2019-07-01", 608_800)]
+    [TestCase(Enchant.caster, 5, "2019-07-01", 608_800)]
+    [TestCase(Enchant.angler, 5, "2019-07-02", 2_608_800)]
+    [TestCase(Enchant.chance, 3, "2020-12-03", 608_800)]
+    [TestCase(Enchant.chance, 3, "2020-12-04", 2_608_800)]
+    [TestCase(Enchant.smoldering, 5, "2026-10-10", 608_800)]
+    [TestCase(Enchant.smoldering, 1, "2026-11-16", 608_800)]
+    [TestCase(Enchant.smoldering, 5, "2026-11-17", 2_608_800)]
+    [TestCase(Enchant.smoldering, 6, "2026-11-17", 608_800)]
+    [TestCase(Enchant.looting_new, 5, "2026-11-16", 608_800)]
+    [TestCase(Enchant.looting_new, 5, "2026-11-17", 2_608_800)]
+    [TestCase(Enchant.dragon_hunter, 5, "2025-08-04", 608_800)]
+    [TestCase(Enchant.dragon_hunter, 5, "2025-08-05", 2_608_800)]
+    [TestCase(Enchant.arcane, 5, "2025-08-04", 608_800)]
+    [TestCase(Enchant.arcane, 5, "2025-08-05", 2_608_800)]
+    [TestCase(Enchant.impaling, 3, "2025-08-04", 2_608_800)]
+    [TestCase(Enchant.impaling, 4, "2025-08-04", 608_800)]
+    [TestCase(Enchant.impaling, 5, "2025-08-05", 2_608_800)]
+    [TestCase(Enchant.magmarizer, 5, "2026-05-25", 608_800)]
+    [TestCase(Enchant.magmarizer, 5, "2026-05-26", 2_608_800)]
+    public async Task TableExemptionUsesSaleDate(Enchant type, byte level, string date, long expectedProfit)
+    {
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(type, level));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+            [new($"ENCHANTMENT_{type.ToString().ToUpperInvariant()}_{level}", 0, sellPrice: 2_000_000)]);
+
+        var flip = await IndexAuction(sell, soldAt: DateTime.Parse(date, CultureInfo.InvariantCulture));
+
+        flip.Profit.Should().Be(expectedProfit);
+    }
+
+    [TestCase(Enchant.power, 5, 6)]
+    [TestCase(Enchant.fire_aspect, 2, 3)]
+    [TestCase(Enchant.scavenger, 2, 4)]
+    public async Task UpgradeAboveTableLimitChargesPaidBook(Enchant type, byte from, byte to)
+    {
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(type, to));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+            [new($"ENCHANTMENT_{type.ToString().ToUpperInvariant()}_{to}", 0, sellPrice: 1_000_000)]);
+
+        var flip = await IndexAuction(sell, buyEnchants: [new(type, from)]);
+
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+        flip.Profit.Should().Be(1_608_800);
+    }
+
+    [TestCase(1, 2, false)]
+    [TestCase(1, 3, false)]
+    [TestCase(1, 3, true)]
+    public async Task MissingEnchantUpgradePriceExcludesProfit(byte from, byte to, bool lookupFails)
+    {
+        const Core.Enchantment.EnchantmentType chimera = Core.Enchantment.EnchantmentType.ultimate_chimera;
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(chimera, to));
+        var lookup = bazaarApi.Setup(b => b.GetAllPricesAsync(0, default));
+        if (lookupFails)
+            lookup.ThrowsAsync(new InvalidOperationException("Bazaar unavailable"));
+        else
+            lookup.ReturnsAsync(() => [new($"ENCHANTMENT_ULTIMATE_CHIMERA_{to}", 0, sellPrice: 100_000_000)]);
+
+        var flip = await IndexAuction(sell, buyEnchants: [new(chimera, from)]);
+
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.Profit.Should().Be(0);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("price unavailable") && c.Label.Contains("ultimate_chimera"));
+    }
+
+    private async Task<PastFlip> IndexAuction(Core.SaveAuction sell, string buyReforge = "None", Dictionary<string, string> buyNbt = null,
+        List<Core.Enchantment> buyEnchants = null, DateTime? soldAt = null, string buyTier = "EPIC")
+    {
+        sell.Uuid = Guid.NewGuid().ToString("N");
+        sell.AuctioneerId = Guid.NewGuid().ToString("N");
+        sell.End = soldAt ?? new DateTime(2026, 12, 10);
+        const string uid = "123456789abc";
+        sell.FlatenedNBT["uid"] = uid;
+        buyNbt ??= new();
+        buyNbt["uid"] = uid;
+        var purchase = new ItemSell(uuid: Guid.NewGuid().ToString("N"), itemTag: sell.Tag, buyer: sell.AuctioneerId,
+            seller: Guid.NewGuid().ToString("N"), highestBid: 10_000_000, timestamp: sell.End.AddDays(-1));
+        var json = JsonConvert.SerializeObject(new
+        {
+            purchase.Uuid, tag = sell.Tag, sell.ItemName, end = purchase.Timestamp, auctioneerId = purchase.Seller,
+            highestBidAmount = purchase.HighestBid, bids = new[] { new { bidder = purchase.Buyer } },
+            reforge = buyReforge, tier = buyTier, flatNbt = buyNbt, enchantments = buyEnchants
+        });
+        auctionsApi.Setup(a => a.ApiAuctionAuctionUuidGetWithHttpInfoAsync(purchase.Uuid, 0, It.IsAny<System.Threading.CancellationToken>()))
+            .ReturnsAsync(new Api.Client.Client.ApiResponse<ColorSaveAuction>(System.Net.HttpStatusCode.OK, new(), null, json));
+        var history = new Dictionary<string, List<ItemSell>> { [uid] = [purchase] };
+        auctionsApi.Setup(a => a.ApiAuctionsUidsSoldPostWithHttpInfoAsync(It.IsAny<InventoryBatchLookup>(), 0, default))
+            .ReturnsAsync(new Api.Client.Client.ApiResponse<Dictionary<string, List<ItemSell>>>(System.Net.HttpStatusCode.OK, null, history));
+        var transactions = new Mock<PlayerState.Client.Api.ITransactionApi>();
+        transactions.Setup(t => t.TransactionUuidItemIdPostAsync(It.IsAny<List<Guid>>(), 0, default)).ReturnsAsync(new Dictionary<string, List<long>>());
+        var storage = new Mock<FlipStorageService>(null, null, null);
+        var saved = new List<PastFlip>();
+        storage.Setup(s => s.SaveFlip(It.IsAny<PastFlip>())).Callback<PastFlip>(saved.Add).Returns(Task.CompletedTask);
+        using var activity = new System.Diagnostics.ActivitySource("test");
+        var tracker = new TrackerService(null, NullLogger<TrackerService>.Instance, auctionsApi.Object, null, null, service,
+            storage.Object, activity, null, null, null, null, transactions.Object, null);
+
+        await tracker.IndexCassandra([sell]);
+        return saved.Single();
+    }
+
+    [TestCase("TOPAZ_0", "PERFECT", "PERFECT_TOPAZ_GEM", 500_000, false)]
+    [TestCase("drill_part_engine", "TEST_ENGINE", "TEST_ENGINE", 9_999, false)]
+    [TestCase("drill_part_engine", "TEST_ENGINE", "TEST_ENGINE", 9_999, true)]
+    public async Task MissingRemovalPriceKeepsFee(string key, string value, string item, int fee, bool emptySummary)
+    {
+        MissingPrice(item, emptySummary);
+
+        var flip = await IndexAuction(CreateAuction("DRILL"), buyNbt: new() { [key] = value });
+
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains(item + " price unavailable") && c.Amount == -fee);
+        flip.ProfitChanges.Should().Contain(c => c.Label == "ah tax");
+    }
+
+    [Test]
+    public async Task EmptyMaxLevelPriceDoesNotCreditPetExperience()
+    {
+        var sell = CreateAuction("PET_BAT", highestBidAmount: 13_000_000);
+        sell.FlatenedNBT["exp"] = ProfitChangeService.ExpPetMaxLevel.ToString();
+        MissingPrice(sell.Tag, emptySummary: true);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag,
+            It.Is<Dictionary<string, string>>(f => f["PetLevel"] == "1"), 0, default))
+            .ReturnsAsync(() => new() { Median = 5_000_000 });
+
+        var flip = await IndexAuction(sell);
+
+        flip.Profit.Should().Be(0);
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("PET_BAT price unavailable") && c.Amount == 0);
+    }
+
+    [TestCase("1")]
+    [TestCase("100")]
+    public async Task MissingPetLevelPriceKeepsTax(string missingLevel)
+    {
+        var sell = CreateAuction("PET_BAT");
+        sell.FlatenedNBT["exp"] = "500000";
+        SetupPetLevelService();
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag,
+            It.Is<Dictionary<string, string>>(f => f["PetLevel"] == missingLevel), 0, default))
+            .ThrowsAsync(new Api.Client.Client.ApiException(404, "item_not_found"));
+
+        var flip = await IndexAuction(sell);
+
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("PET_BAT price unavailable") && c.Amount == 0);
+        flip.ProfitChanges.Should().Contain(c => c.Label == "ah tax");
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task MissingAttributePricesKeepWarning(bool emptySummary)
+    {
+        var buy = CreateAuction("AURORA_CHESTPLATE");
+        var sell = CreateAuction(buy.Tag);
+        buy.FlatenedNBT["mana_pool"] = "2";
+        sell.FlatenedNBT["mana_pool"] = "3";
+        MissingPrice("ATTRIBUTE_SHARD", emptySummary);
+        MissingPrice(sell.Tag, emptySummary);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.Label.Contains("mana_pool") && c.Label.Contains("price unavailable"));
+    }
+
+    [TestCase("3", "2", 250_000, -250_000)]
+    [TestCase("6", "5", 2_000_000, -3_750_000)]
+    public async Task AttributeUpgradeUsesAvailableSourceItemPrice(string target, string pricedLevel, long price, long expected)
+    {
+        var buy = CreateAuction("AURORA_CHESTPLATE");
+        var sell = CreateAuction("HOT_AURORA_CHESTPLATE");
+        buy.FlatenedNBT["mana_pool"] = "2";
+        sell.FlatenedNBT["mana_pool"] = target;
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => []);
+        MissingPrice("ATTRIBUTE_SHARD");
+        MissingPrice(sell.Tag, emptySummary: true);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", pricedLevel } }, 0, default))
+            .ReturnsAsync(() => new() { Median = price });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.Label.Contains("mana_pool") && c.Amount == expected && !c.PriceUnavailable);
+    }
+
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000)]
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000, 20_000_000)]
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "4", -19_000_000, 2_000_000)]
+    [TestCase("mana_pool", "ATTRIBUTE_SHARD", "4", -15_000_000)]
+    [TestCase("breeze", "HOT_AURORA_CHESTPLATE", "5", -10_000_000)]
+    public async Task AttributeUpgradeUsesDestinationCapOnBothSides(string original, string quoteTag, string level, long expected, long sourceFive = 0)
+    {
+        var buy = CreateAuction("AURORA_CHESTPLATE");
+        var sell = CreateAuction("HOT_AURORA_CHESTPLATE");
+        buy.FlatenedNBT[original] = level;
+        sell.FlatenedNBT["mana_pool"] = "6";
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => []);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(quoteTag, new() { { "mana_pool", "2" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = level == "5" ? 3_000_000 : 6_000_000 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "mana_pool", "5" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = 10_000_000 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "5" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = sourceFive });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Single(c => c.Label == "Cost for mana_pool lvl 6").Amount.Should().Be(expected);
+    }
+
+    [TestCase("AURORA_CHESTPLATE", 15_999_999, -23_999_998)]
+    [TestCase("AURORA_CHESTPLATE", 16_000_000, -24_000_000)]
+    [TestCase("AURORA_CHESTPLATE", 16_000_001, -24_000_000)]
+    [TestCase("HOT_AURORA_CHESTPLATE", 15_999_999, -26_999_998)]
+    [TestCase("HOT_AURORA_CHESTPLATE", 16_000_000, -27_000_000)]
+    [TestCase("HOT_AURORA_CHESTPLATE", 16_000_001, -27_000_000)]
+    public async Task AttributeUpgradeIsContinuousAtLevelFiveCap(string sellTag, long destinationFive, long expected)
+    {
+        var buy = CreateAuction("AURORA_CHESTPLATE");
+        var sell = CreateAuction(sellTag);
+        buy.FlatenedNBT["mana_pool"] = "4";
+        sell.FlatenedNBT["mana_pool"] = "6";
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => []);
+        MissingPrice("ATTRIBUTE_SHARD");
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "2" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = 2_000_000 });
+        if (buy.Tag != sell.Tag)
+            pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "5" } }, 0, default))
+                .ReturnsAsync(() => new() { Median = 10_000_000 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "mana_pool", "5" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = destinationFive });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Single(c => c.Label == "Cost for mana_pool lvl 6").Amount.Should().Be(expected);
+    }
+
+    [Test]
+    public async Task UnknownEnchantKeepsWarning()
+    {
+        var buy = CreateAuction("ROD_OF_LEGENDS");
+        var sell = CreateAuction(buy.Tag);
+        sell.Enchantments.Add(new() { Type = Core.Enchantment.EnchantmentType.unknown, Level = 3 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.Label.Contains("Unknown enchantment") && c.Label.Contains("price unavailable"));
+    }
+
+    [Test]
+    public async Task MissingKatMaterialPriceKeepsOtherCosts()
+    {
+        var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.RARE);
+        var sell = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep");
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult>());
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>
+        {
+            new() { Name = "Sheep", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 25_000,
+                Material = "UNKNOWN_MATERIAL", Amount = 8, Material2 = "MUTTON", Amount2 = 16 }
+        });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("UNKNOWN_MATERIAL", null, 0, default))
+            .ThrowsAsync(new Coflnet.Sky.Api.Client.Client.ApiException(404, "{\"slug\":\"item_not_found\"}"));
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("MUTTON", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 100 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC (UNKNOWN_MATERIAL price unavailable)").Amount, Is.Zero);
+        Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC").Amount, Is.EqualTo(-1_600));
+        Assert.That(changes.Single(c => c.Label == "Kat cost for EPIC").Amount, Is.EqualTo(-24_925));
+    }
+
     [Test]
     public async Task KatRecipeIncludesEveryMaterialOnce()
     {
@@ -325,7 +984,7 @@ public class ProfitChangeTests
             new() { Name = "Sheep", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 25_000,
                 Material = "MUTTON", Amount = 16, Material2 = "ENCHANTED_WOOL", Amount2 = 16 }
         });
-        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("MUTTON", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_MUTTON", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_WOOL", null, 0, default)).ReturnsAsync(() => new() { Median = 250 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC (x2)").Amount, Is.EqualTo(-5_600));
@@ -415,11 +1074,81 @@ public class ProfitChangeTests
             new() { ItemId = "UPGRADE_STONE_SUBZERO", CraftCost = 270_000_000}});
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
                 .ReturnsAsync(() => new() { Median = 6_000_000 });
+        SetupPetLevelService("PET_SUBSERO_WISP");
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(5));
         Assert.That(changes[1].Amount, Is.EqualTo(-11500000));
         Assert.That(changes[1].Label, Is.EqualTo("Wisp upgrade stone for FROST"));
         Assert.That(changes[4].Label, Is.EqualTo("Exp cost for 9247386 exp"));
+    }
+
+    [Test]
+    public async Task RecoveredSaleTierIncludesNewTierBoost()
+    {
+        var sell = CreateAuction("PET_ENDER_DRAGON", highestBidAmount: 400_000_000, tier: (Core.Tier)9999);
+        sell.FlatenedNBT["tier"] = "EPIC";
+        sell.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("PET_ITEM_TIER_BOOST", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 90_000_000 });
+
+        var flip = await IndexAuction(sell);
+
+        flip.Profit.Should().Be(285_998_800);
+        flip.ItemTier.Should().Be(Core.Tier.LEGENDARY);
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+    }
+
+    [TestCase("PET_SHEEP", "COMMON", Core.Tier.UNCOMMON)]
+    [TestCase("PET_SHEEP", "UNCOMMON", Core.Tier.RARE)]
+    [TestCase("PET_SHEEP", "RARE", Core.Tier.EPIC)]
+    [TestCase("PET_SHEEP", "LEGENDARY", Core.Tier.LEGENDARY)]
+    [TestCase("PET_BINGO", "LEGENDARY", Core.Tier.MYTHIC)]
+    public void RecoveredBoostedRarityRespectsPetCap(string tag, string tier, Core.Tier expected)
+    {
+        var pet = CreateAuction(tag, tier: Core.Tier.UNKNOWN);
+        pet.FlatenedNBT["tier"] = tier;
+        pet.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+
+        ProfitChangeService.GetValuationWarnings(pet).Should().BeEmpty();
+        pet.Tier.Should().Be(expected);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task RecoveredPurchaseBoostOnlyChargesBaseKatStep(bool retained)
+    {
+        var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.UNKNOWN);
+        buy.FlatenedNBT["tier"] = "RARE";
+        buy.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        var sell = CreateAuction(buy.Tag, buy.ItemName, tier: retained ? Core.Tier.LEGENDARY : Core.Tier.EPIC);
+        if (retained)
+            sell.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Where(c => c.Label.StartsWith("Kat cost")).Select(c => c.Label).Should().Equal("Kat cost for EPIC");
+        changes.Should().NotContain(c => c.Label == "tier Boost cost" || c.PriceUnavailable);
+        buy.Tier.Should().Be(Core.Tier.EPIC);
+    }
+
+    [Test]
+    public async Task TierBoostDoesNotCountAsWispEvolution()
+    {
+        var buy = CreateAuction("PET_FROST_WISP", tier: Core.Tier.RARE);
+        var sell = CreateAuction(buy.Tag, tier: Core.Tier.EPIC);
+        sell.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        sell.FlatenedNBT["exp"] = "1000";
+        SetupPetLevelService(sell.Tag);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 8_000_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().ContainSingle(c => c.Label == "Exp cost for 1000 exp");
+        changes.Should().NotContain(c => c.Label.Contains("stone"));
     }
 
     [Test]
@@ -1039,6 +1768,23 @@ public class ProfitChangeTests
     }
 
     [Test]
+    public async Task RecombobulatedPulseRingNeedsNoBottlesForUnchangedCharge()
+    {
+        var sell = CreateAuction("PULSE_RING", highestBidAmount: 25_000_000, tier: Core.Tier.LEGENDARY);
+        sell.FlatenedNBT["thunder_charge"] = "1000000";
+        sell.FlatenedNBT["rarity_upgrades"] = "1";
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("RECOMBOBULATOR_3000", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 8_000_000 });
+
+        var flip = await IndexAuction(sell, buyNbt: new() { ["thunder_charge"] = "1000000" });
+
+        flip.Profit.Should().Be(6_248_800);
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+        flip.ProfitChanges.Should().NotContain(c => c.Label.Contains("Thunder"));
+        pricesApi.Verify(p => p.ApiItemPriceItemTagGetAsync("THUNDER_IN_A_BOTTLE", null, 0, default), Times.Never);
+    }
+
+    [Test]
     public async Task PulseRingUpgrade()
     {
         var buy = new Core.SaveAuction()
@@ -1209,6 +1955,10 @@ public class ProfitChangeTests
         Assert.That(result.Count, Is.EqualTo(2));
         Assert.That(result[1].Amount, Is.EqualTo(-2000000));
     }
+    [TestCase("5", 3_999_999, 16_000_000, -16_000_000, 0)]
+    [TestCase("5", 4_000_000, 16_000_000, -16_000_000, 0)]
+    [TestCase("5", 4_000_001, 16_000_000, -16_000_000, 0)]
+    [TestCase("3", 3_000_000, 16_000_000, -28_000_000, 0)]
     [TestCase("5", 22_000_000, 14_000_000, -14000000, 5_000_000)]
     [TestCase("4", 63_000_000, 0, -24000000, 2_000_000)]
     public async Task HigherlevelAttributeCheaper(string startLevel, int lvl2Price, int lvl5Price, int target, int shardPrice)
@@ -1289,7 +2039,8 @@ public class ProfitChangeTests
 
         var changes = await service.GetChanges(buy, sell);
 
-        Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
+        changes.Count(c => !c.PriceUnavailable).Should().Be(2);
+        changes.Should().ContainSingle(c => c.PriceUnavailable && c.Label.Contains("fire_aspect"));
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-20_201_200));
     }
 
@@ -1960,22 +2711,33 @@ public class ProfitChangeTests
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-42001210));
     }
 
-    [Test]
-    public async Task ChocolateUpgrade()
+    [TestCase(false, 4_500_000_000)]
+    [TestCase(true, 4_500_000_000)]
+    [TestCase(true, 0)]
+    public async Task ChocolateUpgrade(bool missingStick, long chocolate)
     {
         var buy = CreateAuction("GANACHE_CHOCOLATE_SLAB", "Slab", 20_000_000, Core.Tier.EPIC);
         var sell = CreateAuction("PRESTIGE_CHOCOLATE_REALM", "Realm", 80000000, Core.Tier.LEGENDARY);
         craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() {
                     new() { ItemId = "PRESTIGE_CHOCOLATE_REALM", Ingredients = new() {
                         new() { ItemId = "GANACHE_CHOCOLATE_SLAB", Count = 4 },
-                        new() { ItemId = "SKYBLOCK_CHOCOLATE", Count = 4_500_000_000 }}}
+                        new() { ItemId = "SKYBLOCK_CHOCOLATE", Count = chocolate }}}
                     });
-        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("NIBBLE_CHOCOLATE_STICK", null, 0, default)).ReturnsAsync(() => new() { Median = 220_000 });
+        if (missingStick)
+            MissingPrice("NIBBLE_CHOCOLATE_STICK");
+        else
+            pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("NIBBLE_CHOCOLATE_STICK", null, 0, default)).ReturnsAsync(() => new() { Median = 220_000 });
         itemsApi.Setup(i => i.ItemItemTagGetAsync("PRESTIGE_CHOCOLATE_REALM", It.IsAny<bool?>(), It.IsAny<int>(), default))
             .ReturnsAsync(() => new() { Tag = "PRESTIGE_CHOCOLATE_REALM", Tier = Items.Client.Model.Tier.LEGENDARY });
         var changes = await service.GetChanges(buy, sell);
-        Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes[1].Amount, Is.EqualTo(-3960_000));
+        Assert.That(changes.Count, Is.EqualTo(chocolate == 0 ? 2 : 3), JsonConvert.SerializeObject(changes, Formatting.Indented));
+        Assert.That(changes[1].Label, Does.Contain("GANACHE_CHOCOLATE_SLAB price unavailable"));
+        if (chocolate == 0)
+            pricesApi.Verify(p => p.ApiItemPriceItemTagGetAsync("NIBBLE_CHOCOLATE_STICK", null, 0, default), Times.Never);
+        else if (missingStick)
+            Assert.That(changes[2].Label, Does.Contain("NIBBLE_CHOCOLATE_STICK price unavailable"));
+        else
+            Assert.That(changes[2].Amount, Is.EqualTo(-3_960_000));
     }
 
     [TestCase(null, "magic_find", "TALISMAN_ENRICHMENT_MAGIC_FIND")]
@@ -2911,10 +3673,10 @@ public class ProfitChangeTests
             "Should fallback to market price when no own AH sale is visible");
     }
     /// <summary>
-    /// An item the api does not know (SKYBLOCK_COPPER) has no craft cost; it must not be logged as failure and must not drop the other ingredients.
+    /// An unavailable ingredient must keep its warning alongside known ingredient costs.
     /// </summary>
     [Test]
-    public async Task CraftIngredientNotFoundIsNoCostWithoutErrorLog()
+    public async Task MissingCraftIngredientKeepsWarningAndOtherCosts()
     {
         var logger = new CapturingLogger<ProfitChangeService>();
         var itemService = new HypixelItemService(new System.Net.Http.HttpClient(), NullLogger<HypixelItemService>.Instance);
@@ -2957,7 +3719,7 @@ public class ProfitChangeTests
         var result = await logged.GetChanges(buy, sell);
 
         result.Should().Contain(c => c.Label.Contains("crafting material KUUDRA_TEETH"));
-        result.Should().NotContain(c => c.Label.Contains("SKYBLOCK_COPPER"));
+        result.Should().Contain(c => c.Label.Contains("SKYBLOCK_COPPER price unavailable") && c.Amount == 0);
         logger.Entries.Should().NotContain(e => e.level >= LogLevel.Warning && e.message.Contains("SKYBLOCK_COPPER"));
     }
 
