@@ -33,6 +33,8 @@ public class PriceProvider : IPriceProvider
 
     public async Task<PastFlip.ProfitChange> CostOf(string item, string title, long amount = 1, Dictionary<string, string> filters = null)
     {
+        if (amount == 0)
+            return new(title, 0);
         if (item == "MOVE_JERRY")
             return new PastFlip.ProfitChange()
             {

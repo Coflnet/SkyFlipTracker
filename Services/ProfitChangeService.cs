@@ -43,38 +43,42 @@ public class ProfitChangeService
     };
 
     // https://hypixelskyblock.minecraft.wiki/w/Enchantments#List_of_Enchantments
-    // Retain legacy levels for replays. https://hypixelskyblock.minecraft.wiki/w/Smoldering#Obtaining
-    // https://hypixelskyblock.minecraft.wiki/w/Looting#Obtaining uses LOOTING_NEW.
     private static readonly IReadOnlyDictionary<Enchant, int> MaxEnchantmentTableLevel =
         Constants.MaxEnchantmentTableLevel.SetItems(new Dictionary<Enchant, int>
         {
             [Enchant.aiming] = 5, // Dragon Tracer
-            [Enchant.angler] = 5,
-            [Enchant.arcane] = 5, // Woodsplitter
-            [Enchant.blessing] = 5,
-            [Enchant.caster] = 5,
-            [Enchant.chance] = 3, // Legacy
-            [Enchant.dragon_hunter] = 5, // Gravity
             [Enchant.fire_aspect] = 2,
             [Enchant.flame] = 2,
             [Enchant.frail] = 5,
-            [Enchant.impaling] = 5,
             [Enchant.infinite_quiver] = 5,
             [Enchant.knockback] = 2,
-            [Enchant.looting_new] = 5, // Current Looting (legacy looting caps at III)
             [Enchant.luck_of_the_sea] = 5,
             [Enchant.lure] = 5,
-            [Enchant.magmarizer] = 5, // Pyroclasm
             [Enchant.magnet] = 5,
             [Enchant.piercing] = 1,
             [Enchant.power] = 5,
             [Enchant.punch] = 2,
             [Enchant.rainbow] = 1,
             [Enchant.scavenger] = 3,
-            [Enchant.smoldering] = 5,
             [Enchant.snipe] = 3,
             [Enchant.spiked_hook] = 5,
         });
+
+    // Historical sales use the live release dates, including the old caps for legacy IDs.
+    private static int TableLevel(Enchant type, DateTime soldAt) => type switch
+    {
+        // https://hypixelskyblock.minecraft.wiki/w/Angler#History and /w/Chance#History
+        Enchant.angler or Enchant.blessing or Enchant.caster => soldAt >= new DateTime(2019, 7, 2) ? 5 : 0,
+        Enchant.chance => soldAt >= new DateTime(2020, 12, 4) ? 3 : 0,
+        // Woodsplitter, Gravity and Impaling IV–V. https://hypixelskyblock.minecraft.wiki/w/Changelog/2025/August_5/0
+        Enchant.arcane or Enchant.dragon_hunter => soldAt >= new DateTime(2025, 8, 5) ? 5 : 0,
+        Enchant.impaling => soldAt >= new DateTime(2025, 8, 5) ? 5 : 3,
+        // https://hypixelskyblock.minecraft.wiki/w/Changelog/2026/May_26
+        Enchant.magmarizer => soldAt >= new DateTime(2026, 5, 26) ? 5 : 0,
+        // https://hypixelskyblock.minecraft.wiki/w/Smoldering#History and /w/Looting#History
+        Enchant.smoldering or Enchant.looting_new => soldAt >= new DateTime(2026, 11, 17) ? 5 : 0,
+        _ => MaxEnchantmentTableLevel.GetValueOrDefault(type)
+    };
 
     /// <summary>
     /// Keys containing itemTags that can be removed
@@ -243,7 +247,8 @@ public class ProfitChangeService
                 if (wasRecombobulated)
                     targetTier--;
                 var toibCount = (int.Parse(currentCharge) - buy.GetNbtValue("thunder_charge")) / 50_000;
-                yield return await priceProvider.CostOf("THUNDER_IN_A_BOTTLE", $"{toibCount}x Thunder in a bottle", toibCount);
+                if (toibCount > 0)
+                    yield return await priceProvider.CostOf("THUNDER_IN_A_BOTTLE", $"{toibCount}x Thunder in a bottle", toibCount);
                 targetTier = buy.Tier; // handled conversion, don't log
             }
             if ((int)buy.Tier != (int)targetTier)
@@ -512,6 +517,8 @@ public class ProfitChangeService
                 yield return new PastFlip.ProfitChange("Coins", -(long)item.Cost);
                 continue;
             }
+            if (count <= 0)
+                continue;
             if (item.ItemId == "SKYBLOCK_CHOCOLATE")
             {
                 var chocolateStickCost = await priceProvider.CostOf("NIBBLE_CHOCOLATE_STICK", "Chocolate stick");
@@ -519,8 +526,6 @@ public class ProfitChangeService
                     : new PastFlip.ProfitChange($"{count} Chocolate", chocolateStickCost.Amount * count / 250_000_000);
                 continue;
             }
-            if (count <= 0)
-                continue;
             var title = $"crafting material {item.ItemId}" + (count > 1 ? $" x{count}" : "");
             PastFlip.ProfitChange change;
             try
@@ -732,15 +737,15 @@ public class ProfitChangeService
         if (!levelTwo.HasValue)
             return PastFlip.ProfitChange.Unavailable(label, sellTag);
 
-        var sellValue = Math.Pow(2, sellLevel - 2) * levelTwo.Value;
-        var buyValue = Math.Pow(2, baseLevel - 2) * levelTwo.Value;
-        if (sellFive.HasValue)
-            sellValue = Math.Min(Math.Pow(2, sellLevel - 5) * sellFive.Value, sellValue);
-        if (baseLevel < 5 && buyFive.HasValue)
+        // Cap the unit price before scaling either side of the upgrade.
+        var capped = sellFive <= levelTwo * 8;
+        var unit = capped ? sellFive.Value / 8d : levelTwo.Value;
+        var sellValue = Math.Pow(2, sellLevel - 2) * unit;
+        var buyValue = Math.Pow(2, baseLevel - 2) * unit;
+        if (!capped && baseLevel < 5 && buyFive.HasValue)
             buyValue = Math.Min(buyValue, buyFive.Value / 2);
-        // If the destination cap reverses the upgrade, reprice the source on the same scale.
-        if (buyValue > sellValue && (buyFive ?? sellFive) is long five)
-            buyValue = Math.Min(Math.Pow(2, baseLevel - 5) * five, sellValue);
+        if (buyFive.HasValue || sellFive.HasValue)
+            buyValue = Math.Min(buyValue, sellValue);
         return new(label, -(long)(sellValue - buyValue));
     }
 
@@ -950,7 +955,7 @@ public class ProfitChangeService
                 Amount = difference
             };
         }
-        var tableLevel = MaxEnchantmentTableLevel.GetValueOrDefault(item.Type);
+        var tableLevel = TableLevel(item.Type, sell.End);
         if (item.Level <= tableLevel)
             return null;
         var label = $"Enchant {item.Type} {item.Level}";

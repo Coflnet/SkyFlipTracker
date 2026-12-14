@@ -469,7 +469,8 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
                     List<PastFlip.ProfitChange> changes = new();
                     try
                     {
-                        changes = buy.HighestBidAmount < 0 ? new() : await profitChangeService.GetChanges(buy, sell).ConfigureAwait(false);
+                        // The rod credit covers the part. Its unrelated standalone sale cannot establish item changes.
+                        changes = buy.HighestBidAmount < 0 ? new() : await profitChangeService.GetChanges(removedFromRod ? sell : buy, sell).ConfigureAwait(false);
                         if (buy.AuctioneerId == null)
                             logger.LogInformation($"trade changes retrieved  {item.buy.ItemTag}");
                         if (buy.HighestBidAmount >= 0 && buy.End > sell.End - TimeSpan.FromDays(14))
@@ -685,7 +686,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
                 var credit = await FindRodCredit(sale, token);
                 if (credit?.Rod.PurchaseAuctionId != rod.PurchaseAuctionId || !await ClaimRodCredit(credit, sale))
                     continue;
-                ApplyRodCredit(part, credit);
+                ApplyRodCredit(part, credit, sold);
                 await flipStorageService.SaveFlip(part);
             }
         }
@@ -703,7 +704,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
                 && string.Equals(held, part.ItemTag, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static void ApplyRodCredit(PastFlip part, RodCredit credit)
+        private static void ApplyRodCredit(PastFlip part, RodCredit credit, SaveAuction sold)
         {
             part.PurchaseAuctionId = credit.Rod.PurchaseAuctionId;
             part.PurchaseCost = credit.Amount;
@@ -711,6 +712,15 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
             part.TargetPrice = 0;
             part.FinderType = LowPricedAuction.FinderType.UNKOWN;
             part.Flags &= ~FlipFlags.DifferentBuyer;
+            // Keep sale fees and any unexplained legacy flag. Replace standalone comparisons with sale warnings.
+            var changes = part.ProfitChanges?.ToList() ?? [];
+            if (changes.RemoveAll(c => c.Label != "ah tax" && !c.Label.StartsWith("Listing attempt ")) > 0)
+                part.Flags &= ~FlipFlags.UncertainCost;
+            changes.AddRange(ProfitChangeService.GetValuationWarnings(sold));
+            if (changes.Any(c => c.PriceUnavailable))
+                part.Flags |= FlipFlags.UncertainCost;
+            part.SerialisedProfitChanges = null;
+            part.ProfitChanges = changes;
             part.Profit = GetPartProfit(part);
         }
 

@@ -506,6 +506,21 @@ public class ProfitChangeTests
             request.ThrowsAsync(new Api.Client.Client.ApiException(404, "item_not_found"));
     }
 
+    [Test]
+    public async Task ZeroQuantitySkipsPriceLookups()
+    {
+        var provider = new PriceProvider(playerapi.Object, pricesApi.Object, new(), auctionsApi.Object, craftsApi.Object,
+            new(), NullLogger.Instance);
+
+        var change = await provider.CostOf("ESSENCE_WITHER", "Star upgrade", 0);
+
+        change.PriceUnavailable.Should().BeFalse();
+        change.Amount.Should().Be(0);
+        playerapi.VerifyNoOtherCalls();
+        pricesApi.VerifyNoOtherCalls();
+        craftsApi.VerifyNoOtherCalls();
+    }
+
     [TestCase("MUTTON", true)]
     [TestCase("ENCHANTMENT_SHARPNESS_3", false)]
     public async Task EmptyMarketFallbacksDoNotPriceItemsAtZero(string item, bool cached)
@@ -653,6 +668,39 @@ public class ProfitChangeTests
         flip.Profit.Should().Be(2_608_800);
     }
 
+    [TestCase(Enchant.angler, 5, "2019-07-01", 608_800)]
+    [TestCase(Enchant.blessing, 5, "2019-07-01", 608_800)]
+    [TestCase(Enchant.caster, 5, "2019-07-01", 608_800)]
+    [TestCase(Enchant.angler, 5, "2019-07-02", 2_608_800)]
+    [TestCase(Enchant.chance, 3, "2020-12-03", 608_800)]
+    [TestCase(Enchant.chance, 3, "2020-12-04", 2_608_800)]
+    [TestCase(Enchant.smoldering, 5, "2026-10-10", 608_800)]
+    [TestCase(Enchant.smoldering, 1, "2026-11-16", 608_800)]
+    [TestCase(Enchant.smoldering, 5, "2026-11-17", 2_608_800)]
+    [TestCase(Enchant.smoldering, 6, "2026-11-17", 608_800)]
+    [TestCase(Enchant.looting_new, 5, "2026-11-16", 608_800)]
+    [TestCase(Enchant.looting_new, 5, "2026-11-17", 2_608_800)]
+    [TestCase(Enchant.dragon_hunter, 5, "2025-08-04", 608_800)]
+    [TestCase(Enchant.dragon_hunter, 5, "2025-08-05", 2_608_800)]
+    [TestCase(Enchant.arcane, 5, "2025-08-04", 608_800)]
+    [TestCase(Enchant.arcane, 5, "2025-08-05", 2_608_800)]
+    [TestCase(Enchant.impaling, 3, "2025-08-04", 2_608_800)]
+    [TestCase(Enchant.impaling, 4, "2025-08-04", 608_800)]
+    [TestCase(Enchant.impaling, 5, "2025-08-05", 2_608_800)]
+    [TestCase(Enchant.magmarizer, 5, "2026-05-25", 608_800)]
+    [TestCase(Enchant.magmarizer, 5, "2026-05-26", 2_608_800)]
+    public async Task TableExemptionUsesSaleDate(Enchant type, byte level, string date, long expectedProfit)
+    {
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(type, level));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+            [new($"ENCHANTMENT_{type.ToString().ToUpperInvariant()}_{level}", 0, sellPrice: 2_000_000)]);
+
+        var flip = await IndexAuction(sell, soldAt: DateTime.Parse(date, CultureInfo.InvariantCulture));
+
+        flip.Profit.Should().Be(expectedProfit);
+    }
+
     [TestCase(Enchant.power, 5, 6)]
     [TestCase(Enchant.fire_aspect, 2, 3)]
     [TestCase(Enchant.scavenger, 2, 4)]
@@ -691,11 +739,11 @@ public class ProfitChangeTests
     }
 
     private async Task<PastFlip> IndexAuction(Core.SaveAuction sell, string buyReforge = "None", Dictionary<string, string> buyNbt = null,
-        List<Core.Enchantment> buyEnchants = null)
+        List<Core.Enchantment> buyEnchants = null, DateTime? soldAt = null)
     {
         sell.Uuid = Guid.NewGuid().ToString("N");
         sell.AuctioneerId = Guid.NewGuid().ToString("N");
-        sell.End = new DateTime(2026, 12, 10);
+        sell.End = soldAt ?? new DateTime(2026, 12, 10);
         const string uid = "123456789abc";
         sell.FlatenedNBT["uid"] = uid;
         buyNbt ??= new();
@@ -811,9 +859,11 @@ public class ProfitChangeTests
     }
 
     [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000)]
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000, 20_000_000)]
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "4", -15_000_000, 2_000_000)]
     [TestCase("mana_pool", "ATTRIBUTE_SHARD", "4", -15_000_000)]
     [TestCase("breeze", "HOT_AURORA_CHESTPLATE", "5", -10_000_000)]
-    public async Task AttributeUpgradeWithOnlyDestinationFiveNeverCreditsProfit(string original, string quoteTag, string level, long expected)
+    public async Task AttributeUpgradeUsesDestinationCapOnBothSides(string original, string quoteTag, string level, long expected, long sourceFive = 0)
     {
         var buy = CreateAuction("AURORA_CHESTPLATE");
         var sell = CreateAuction("HOT_AURORA_CHESTPLATE");
@@ -824,6 +874,8 @@ public class ProfitChangeTests
             .ReturnsAsync(() => new() { Median = level == "5" ? 3_000_000 : 6_000_000 });
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "mana_pool", "5" } }, 0, default))
             .ReturnsAsync(() => new() { Median = 10_000_000 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "5" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = sourceFive });
 
         var changes = await service.GetChanges(buy, sell);
 
@@ -1660,6 +1712,23 @@ public class ProfitChangeTests
     }
 
     [Test]
+    public async Task RecombobulatedPulseRingNeedsNoBottlesForUnchangedCharge()
+    {
+        var sell = CreateAuction("PULSE_RING", highestBidAmount: 25_000_000, tier: Core.Tier.LEGENDARY);
+        sell.FlatenedNBT["thunder_charge"] = "1000000";
+        sell.FlatenedNBT["rarity_upgrades"] = "1";
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("RECOMBOBULATOR_3000", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 8_000_000 });
+
+        var flip = await IndexAuction(sell, buyNbt: new() { ["thunder_charge"] = "1000000" });
+
+        flip.Profit.Should().Be(6_248_800);
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+        flip.ProfitChanges.Should().NotContain(c => c.Label.Contains("Thunder"));
+        pricesApi.Verify(p => p.ApiItemPriceItemTagGetAsync("THUNDER_IN_A_BOTTLE", null, 0, default), Times.Never);
+    }
+
+    [Test]
     public async Task PulseRingUpgrade()
     {
         var buy = new Core.SaveAuction()
@@ -1830,6 +1899,10 @@ public class ProfitChangeTests
         Assert.That(result.Count, Is.EqualTo(2));
         Assert.That(result[1].Amount, Is.EqualTo(-2000000));
     }
+    [TestCase("5", 3_999_999, 16_000_000, -16_000_000, 0)]
+    [TestCase("5", 4_000_000, 16_000_000, -16_000_000, 0)]
+    [TestCase("5", 4_000_001, 16_000_000, -16_000_000, 0)]
+    [TestCase("3", 3_000_000, 16_000_000, -28_000_000, 0)]
     [TestCase("5", 22_000_000, 14_000_000, -14000000, 5_000_000)]
     [TestCase("4", 63_000_000, 0, -24000000, 2_000_000)]
     public async Task HigherlevelAttributeCheaper(string startLevel, int lvl2Price, int lvl5Price, int target, int shardPrice)
@@ -2582,16 +2655,17 @@ public class ProfitChangeTests
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-42001210));
     }
 
-    [TestCase(false)]
-    [TestCase(true)]
-    public async Task ChocolateUpgrade(bool missingStick)
+    [TestCase(false, 4_500_000_000)]
+    [TestCase(true, 4_500_000_000)]
+    [TestCase(true, 0)]
+    public async Task ChocolateUpgrade(bool missingStick, long chocolate)
     {
         var buy = CreateAuction("GANACHE_CHOCOLATE_SLAB", "Slab", 20_000_000, Core.Tier.EPIC);
         var sell = CreateAuction("PRESTIGE_CHOCOLATE_REALM", "Realm", 80000000, Core.Tier.LEGENDARY);
         craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() {
                     new() { ItemId = "PRESTIGE_CHOCOLATE_REALM", Ingredients = new() {
                         new() { ItemId = "GANACHE_CHOCOLATE_SLAB", Count = 4 },
-                        new() { ItemId = "SKYBLOCK_CHOCOLATE", Count = 4_500_000_000 }}}
+                        new() { ItemId = "SKYBLOCK_CHOCOLATE", Count = chocolate }}}
                     });
         if (missingStick)
             MissingPrice("NIBBLE_CHOCOLATE_STICK");
@@ -2600,9 +2674,11 @@ public class ProfitChangeTests
         itemsApi.Setup(i => i.ItemItemTagGetAsync("PRESTIGE_CHOCOLATE_REALM", It.IsAny<bool?>(), It.IsAny<int>(), default))
             .ReturnsAsync(() => new() { Tag = "PRESTIGE_CHOCOLATE_REALM", Tier = Items.Client.Model.Tier.LEGENDARY });
         var changes = await service.GetChanges(buy, sell);
-        Assert.That(changes.Count, Is.EqualTo(3), JsonConvert.SerializeObject(changes, Formatting.Indented));
+        Assert.That(changes.Count, Is.EqualTo(chocolate == 0 ? 2 : 3), JsonConvert.SerializeObject(changes, Formatting.Indented));
         Assert.That(changes[1].Label, Does.Contain("GANACHE_CHOCOLATE_SLAB price unavailable"));
-        if (missingStick)
+        if (chocolate == 0)
+            pricesApi.Verify(p => p.ApiItemPriceItemTagGetAsync("NIBBLE_CHOCOLATE_STICK", null, 0, default), Times.Never);
+        else if (missingStick)
             Assert.That(changes[2].Label, Does.Contain("NIBBLE_CHOCOLATE_STICK price unavailable"));
         else
             Assert.That(changes[2].Amount, Is.EqualTo(-3_960_000));
