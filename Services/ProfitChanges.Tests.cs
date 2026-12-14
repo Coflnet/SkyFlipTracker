@@ -11,6 +11,7 @@ using Newtonsoft.Json;
 using Coflnet.Sky.Core.Services;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using Enchant = Coflnet.Sky.Core.Enchantment.EnchantmentType;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
@@ -613,16 +614,59 @@ public class ProfitChangeTests
         flip.ProfitChanges.Should().Contain(c => c.Label.Contains("ultimate_chimera") && c.Amount == -price);
     }
 
-    [Test]
-    public async Task TableEnchantDoesNotRequireBookPrice()
+    [TestCase(Enchant.sharpness, 5)]
+    [TestCase(Enchant.aiming, 5)]
+    [TestCase(Enchant.angler, 5)]
+    [TestCase(Enchant.arcane, 5)]
+    [TestCase(Enchant.blessing, 5)]
+    [TestCase(Enchant.caster, 5)]
+    [TestCase(Enchant.chance, 3)]
+    [TestCase(Enchant.dragon_hunter, 5)]
+    [TestCase(Enchant.fire_aspect, 2)]
+    [TestCase(Enchant.flame, 2)]
+    [TestCase(Enchant.frail, 5)]
+    [TestCase(Enchant.impaling, 5)]
+    [TestCase(Enchant.infinite_quiver, 5)]
+    [TestCase(Enchant.knockback, 2)]
+    [TestCase(Enchant.looting_new, 5)]
+    [TestCase(Enchant.luck_of_the_sea, 5)]
+    [TestCase(Enchant.lure, 5)]
+    [TestCase(Enchant.magmarizer, 5)]
+    [TestCase(Enchant.magnet, 5)]
+    [TestCase(Enchant.piercing, 1)]
+    [TestCase(Enchant.power, 5)]
+    [TestCase(Enchant.punch, 2)]
+    [TestCase(Enchant.rainbow, 1)]
+    [TestCase(Enchant.scavenger, 3)]
+    [TestCase(Enchant.smoldering, 5)]
+    [TestCase(Enchant.snipe, 3)]
+    [TestCase(Enchant.spiked_hook, 5)]
+    public async Task TableEnchantDoesNotRequireBookPrice(Enchant type, byte level)
     {
         var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
-        sell.Enchantments.Add(new(Core.Enchantment.EnchantmentType.sharpness, 5));
+        sell.Enchantments.Add(new(type, level));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() => []);
 
         var flip = await IndexAuction(sell);
 
         flip.Flags.Should().Be(Models.FlipFlags.None);
         flip.Profit.Should().Be(2_608_800);
+    }
+
+    [TestCase(Enchant.power, 5, 6)]
+    [TestCase(Enchant.fire_aspect, 2, 3)]
+    [TestCase(Enchant.scavenger, 2, 4)]
+    public async Task UpgradeAboveTableLimitChargesPaidBook(Enchant type, byte from, byte to)
+    {
+        var sell = CreateAuction("HYPERION", highestBidAmount: 13_000_000);
+        sell.Enchantments.Add(new(type, to));
+        bazaarApi.Setup(b => b.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+            [new($"ENCHANTMENT_{type.ToString().ToUpperInvariant()}_{to}", 0, sellPrice: 1_000_000)]);
+
+        var flip = await IndexAuction(sell, buyEnchants: [new(type, from)]);
+
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+        flip.Profit.Should().Be(1_608_800);
     }
 
     [TestCase(1, 2, false)]
@@ -764,6 +808,26 @@ public class ProfitChangeTests
         var changes = await service.GetChanges(buy, sell);
 
         changes.Should().Contain(c => c.Label.Contains("mana_pool") && c.Amount == expected && !c.PriceUnavailable);
+    }
+
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000)]
+    [TestCase("mana_pool", "ATTRIBUTE_SHARD", "4", -15_000_000)]
+    [TestCase("breeze", "HOT_AURORA_CHESTPLATE", "5", -10_000_000)]
+    public async Task AttributeUpgradeWithOnlyDestinationFiveNeverCreditsProfit(string original, string quoteTag, string level, long expected)
+    {
+        var buy = CreateAuction("AURORA_CHESTPLATE");
+        var sell = CreateAuction("HOT_AURORA_CHESTPLATE");
+        buy.FlatenedNBT[original] = level;
+        sell.FlatenedNBT["mana_pool"] = "6";
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => []);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(quoteTag, new() { { "mana_pool", "2" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = level == "5" ? 3_000_000 : 6_000_000 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "mana_pool", "5" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = 10_000_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Single(c => c.Label == "Cost for mana_pool lvl 6").Amount.Should().Be(expected);
     }
 
     [Test]
@@ -908,6 +972,75 @@ public class ProfitChangeTests
         Assert.That(changes[1].Amount, Is.EqualTo(-11500000));
         Assert.That(changes[1].Label, Is.EqualTo("Wisp upgrade stone for FROST"));
         Assert.That(changes[4].Label, Is.EqualTo("Exp cost for 9247386 exp"));
+    }
+
+    [Test]
+    public async Task RecoveredSaleTierIncludesNewTierBoost()
+    {
+        var sell = CreateAuction("PET_ENDER_DRAGON", highestBidAmount: 400_000_000, tier: (Core.Tier)9999);
+        sell.FlatenedNBT["tier"] = "EPIC";
+        sell.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("PET_ITEM_TIER_BOOST", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 90_000_000 });
+
+        var flip = await IndexAuction(sell);
+
+        flip.Profit.Should().Be(285_998_800);
+        flip.ItemTier.Should().Be(Core.Tier.LEGENDARY);
+        flip.Flags.Should().Be(Models.FlipFlags.None);
+    }
+
+    [TestCase("PET_SHEEP", "COMMON", Core.Tier.UNCOMMON)]
+    [TestCase("PET_SHEEP", "UNCOMMON", Core.Tier.RARE)]
+    [TestCase("PET_SHEEP", "RARE", Core.Tier.EPIC)]
+    [TestCase("PET_SHEEP", "LEGENDARY", Core.Tier.LEGENDARY)]
+    [TestCase("PET_BINGO", "LEGENDARY", Core.Tier.MYTHIC)]
+    public void RecoveredBoostedRarityRespectsPetCap(string tag, string tier, Core.Tier expected)
+    {
+        var pet = CreateAuction(tag, tier: Core.Tier.UNKNOWN);
+        pet.FlatenedNBT["tier"] = tier;
+        pet.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+
+        ProfitChangeService.GetValuationWarnings(pet).Should().BeEmpty();
+        pet.Tier.Should().Be(expected);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task RecoveredPurchaseBoostOnlyChargesBaseKatStep(bool retained)
+    {
+        var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.UNKNOWN);
+        buy.FlatenedNBT["tier"] = "RARE";
+        buy.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        var sell = CreateAuction(buy.Tag, buy.ItemName, tier: retained ? Core.Tier.LEGENDARY : Core.Tier.EPIC);
+        if (retained)
+            sell.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 1_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Where(c => c.Label.StartsWith("Kat cost")).Select(c => c.Label).Should().Equal("Kat cost for EPIC");
+        changes.Should().NotContain(c => c.Label == "tier Boost cost" || c.PriceUnavailable);
+        buy.Tier.Should().Be(Core.Tier.EPIC);
+    }
+
+    [Test]
+    public async Task TierBoostDoesNotCountAsWispEvolution()
+    {
+        var buy = CreateAuction("PET_FROST_WISP", tier: Core.Tier.RARE);
+        var sell = CreateAuction(buy.Tag, tier: Core.Tier.EPIC);
+        sell.FlatenedNBT["heldItem"] = "PET_ITEM_TIER_BOOST";
+        sell.FlatenedNBT["exp"] = "1000";
+        SetupPetLevelService(sell.Tag);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 8_000_000 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().ContainSingle(c => c.Label == "Exp cost for 1000 exp");
+        changes.Should().NotContain(c => c.Label.Contains("stone"));
     }
 
     [Test]
