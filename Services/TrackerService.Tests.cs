@@ -778,6 +778,29 @@ public class TrackerServiceTests
     [Test]
     public async Task FullStackPurchaseIsNotCombinedWithLaterSmallerPurchase()
     {
+        var flip = await IndexGoldenGifts();
+
+        flip.ProfitChanges.Should().NotContain(c => c.Label == "Item purchase (combined stack)");
+        flip.Profit.Should().Be(14_700_000 - 11_000_000 - 442_200);
+        flip.Flags.Should().Be(FlipFlags.None);
+    }
+
+    [TestCase("rarity")]
+    [TestCase("reforge")]
+    [TestCase("enchantment")]
+    [TestCase("rarity", true)]
+    public async Task NoUidUnknownValuationExcludesProfit(string field, bool combined = false)
+    {
+        var flip = await IndexGoldenGifts(field, combined);
+
+        flip.PurchaseCost.Should().Be(11_000_000);
+        flip.Flags.Should().HaveFlag(FlipFlags.UncertainCost);
+        flip.Profit.Should().Be(0);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("price unavailable") && c.Label.Contains("Unknown " + field));
+    }
+
+    private static async Task<PastFlip> IndexGoldenGifts(string unknown = null, bool combined = false)
+    {
         const string owner = "10000000000000000000000000000001";
         const string sixStackPurchase = "d97ed449e08d4208a86ed466fd180b04";
         const string laterThreeStackPurchase = "43843532a2814f69bd8cfd64863345b4";
@@ -801,6 +824,10 @@ public class TrackerServiceTests
             Bids = new() { new() { Bidder = "30000000000000000000000000000003", Amount = 14_700_000, Timestamp = At(19, 16, 12, 43) } },
             FlatenedNBT = new()
         };
+        if (unknown == "reforge")
+            sell.Reforge = (ItemReferences.Reforge)9999;
+        if (unknown == "enchantment")
+            sell.Enchantments = [new((Enchantment.EnchantmentType)9999, 1)];
         var purchases = new List<Api.Client.Model.BidResult>
         {
             new(auctionId: laterThreeStackPurchase, itemName: "Golden Gift", tag: "GOLD_GIFT", highestBid: 4_000_000, end: At(19, 15, 33, 56), bin: true),
@@ -811,8 +838,10 @@ public class TrackerServiceTests
         players.Setup(x => x.ApiPlayerPlayerUuidBidsGetAsync(owner, It.IsAny<int?>(), It.IsAny<Dictionary<string, string>>(), It.IsAny<int>(), It.IsAny<System.Threading.CancellationToken>()))
             .ReturnsAsync(purchases);
         var auctions = new Mock<Api.Client.Api.IAuctionsApi>();
-        SetupGoldGiftPurchase(auctions, sixStackPurchase, 6, 11_000_000, At(19, 15, 5, 55), At(19, 15, 6, 56));
-        SetupGoldGiftPurchase(auctions, laterThreeStackPurchase, 3, 4_000_000, At(19, 15, 32, 38), At(19, 15, 33, 56));
+        SetupGoldGiftPurchase(auctions, sixStackPurchase, combined ? 3 : 6, 11_000_000, At(19, 15, 5, 55), At(19, 15, 6, 56),
+            unknown == "rarity" && !combined ? "future" : "SPECIAL");
+        SetupGoldGiftPurchase(auctions, laterThreeStackPurchase, 3, 4_000_000, At(19, 15, 32, 38), At(19, 15, 33, 56),
+            combined ? "future" : "SPECIAL");
         var savedFlips = new List<PastFlip>();
         var storage = new Mock<FlipStorageService>(null, null, null);
         storage.Setup(x => x.SaveFlip(It.IsAny<PastFlip>())).Callback<PastFlip>(savedFlips.Add).Returns(Task.CompletedTask);
@@ -829,11 +858,10 @@ public class TrackerServiceTests
 
         var flip = savedFlips.Should().ContainSingle().Subject;
         flip.PurchaseAuctionId.Should().Be(Guid.Parse(sixStackPurchase));
-        flip.ProfitChanges.Should().NotContain(c => c.Label == "Item purchase (combined stack)");
-        flip.Profit.Should().Be(14_700_000 - 11_000_000 - 442_200);
+        return flip;
     }
 
-    private static void SetupGoldGiftPurchase(Mock<Api.Client.Api.IAuctionsApi> auctions, string uuid, int count, long price, DateTime start, DateTime end)
+    private static void SetupGoldGiftPurchase(Mock<Api.Client.Api.IAuctionsApi> auctions, string uuid, int count, long price, DateTime start, DateTime end, string tier)
     {
         var json = JsonConvert.SerializeObject(new
         {
@@ -847,7 +875,7 @@ public class TrackerServiceTests
             auctioneerId = "20000000000000000000000000000002",
             bids = new[] { new { bidder = "10000000000000000000000000000001", amount = price, timestamp = end } },
             reforge = "None",
-            tier = "SPECIAL",
+            tier,
             bin = true,
             flatNbt = new Dictionary<string, string>()
         });
