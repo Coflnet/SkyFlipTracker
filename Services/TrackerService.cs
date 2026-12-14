@@ -716,7 +716,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         private static long GetPartProfit(PastFlip part)
         {
-            return part.SellTime - part.PurchaseTime > RodCreditWindow
+            return part.Flags.HasFlag(FlipFlags.UncertainCost) || part.SellTime - part.PurchaseTime > RodCreditWindow
                 ? 0
                 : part.SellPrice - part.PurchaseCost + (part.ProfitChanges?.Sum(c => c.Amount) ?? 0);
         }

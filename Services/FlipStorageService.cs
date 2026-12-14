@@ -203,8 +203,9 @@ public class FlipStorageService
     {
         var session = await GetSession();
         var table = GetFlipsTable(session);
-        var result = await table.Where(f => f.Flipper == flipper && f.SellTime >= start && f.SellTime <= end).Select(f => f.Profit).ExecuteAsync();
-        return result.Sum();
+        var result = await table.Where(f => f.Flipper == flipper && f.SellTime >= start && f.SellTime <= end)
+            .Select(f => new { f.Profit, f.Flags }).ExecuteAsync();
+        return result.Where(f => !f.Flags.HasFlag(FlipFlags.UncertainCost)).Sum(f => f.Profit);
     }
 
     private static Table<PastFlip> GetFlipsTable(ISession session)

@@ -5,10 +5,12 @@ using System.Linq;
 using System.Reflection;
 using System.Threading.Tasks;
 using Cassandra;
+using Cassandra.Data.Linq;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.SkyAuctionTracker.Models;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
@@ -47,6 +49,41 @@ class CassandraSmokeTests
             Assert.That(output, Does.Contain("TEST_OUTPUT=bounded"));
             Assert.That(output, Does.Contain("FullyQualifiedName=Coflnet.Sky.SkyAuctionTracker.Services.CassandraSmokeTests.CassandraServerRoundTrip"));
         });
+    }
+
+    [Test]
+    public async Task GetProfitExcludesUncertainCostsAndIncludesLegacyRows()
+    {
+        using var cluster = Cluster.Builder().AddContactPoint("127.0.0.1").Build();
+        var session = new Mock<ISession>();
+        var rows = new Mock<RowSet> { CallBase = true };
+        var columns = new[]
+        {
+            new CqlColumn { Name = "profit", Type = typeof(long), Index = 0 },
+            new CqlColumn { Name = "flags", Type = typeof(int), Index = 1 }
+        };
+        Row[] flips = [ProfitRow(400, null), ProfitRow(-100, FlipFlags.DifferentBuyer), ProfitRow(-60_881, FlipFlags.DifferentBuyer | FlipFlags.UncertainCost)];
+        rows.Setup(x => x.GetEnumerator()).Returns(() => flips.AsEnumerable().GetEnumerator());
+        session.SetupGet(x => x.Cluster).Returns(cluster);
+        session.Setup(x => x.PrepareAsync(It.IsAny<string>()))
+            .Callback<string>(cql => rows.Object.Columns = columns.Where(c => cql.Contains(c.Name, StringComparison.OrdinalIgnoreCase)).ToArray())
+            .ReturnsAsync(new PreparedStatement());
+        session.Setup(x => x.ExecuteAsync(It.IsAny<IStatement>(), It.IsAny<string>())).ReturnsAsync(rows.Object);
+        var service = new FlipStorageService(NullLogger<FlipStorageService>.Instance, null, session.Object);
+        var end = DateTime.UtcNow;
+
+        var profit = await service.GetProfit(Guid.NewGuid(), end, end.AddDays(-1));
+
+        Assert.That(profit, Is.EqualTo(300));
+    }
+
+    private static Row ProfitRow(long profit, FlipFlags? flags)
+    {
+        var row = new Mock<Row>();
+        row.Setup(x => x.IsNull(1)).Returns(flags == null);
+        row.Setup(x => x.GetValue<long>(0)).Returns(profit);
+        row.Setup(x => x.GetValue<int>(1)).Returns((int)flags.GetValueOrDefault());
+        return row.Object;
     }
 
     [Test]
@@ -137,6 +174,15 @@ class CassandraSmokeTests
             AssertRoundTrip(limitedUnknownResult.Single(), expectedUnknown);
             AssertRoundTrip(limitedNonzeroResult.Single(), expectedNonzero);
         });
+
+        await service.GetTable(session).CreateIfNotExistsAsync();
+        var uncertain = CreateFlip(unknown, start.AddMinutes(1), 1005, "UNCERTAIN_SMOKE");
+        uncertain.Flags = FlipFlags.DifferentBuyer | FlipFlags.UncertainCost;
+        await service.SaveFlips([expectedUnknown, uncertain]);
+
+        var profit = await service.GetProfit(expectedUnknown.Flipper, end, start);
+
+        Assert.That(profit, Is.EqualTo(expectedUnknown.Profit));
     }
 
     private static async Task VerifyPlayerIdLookup(FlipStorageService service, ISession session)

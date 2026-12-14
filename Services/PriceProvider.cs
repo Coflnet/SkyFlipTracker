@@ -45,7 +45,7 @@ public class PriceProvider : IPriceProvider
                 Label = title,
                 Amount = -amount
             };
-        if (priceCache.TryGetValue(item, out var price))
+        if (priceCache.TryGetValue(item, out var price) && price > 0)
         {
             return new PastFlip.ProfitChange()
             {
@@ -94,17 +94,23 @@ public class PriceProvider : IPriceProvider
 
     private async Task<long?> GetMarketPrice(string item, Dictionary<string, string> filters)
     {
+        var price = await GetPrice(pricesApi, item, filters);
+        if (price == null && filters != null)
+            price = await GetPrice(pricesApi, item);
+        if (price != null || !item.StartsWith("ENCHANTMENT_"))
+            return price?.Median;
+
+        var levelIndex = item.LastIndexOf('_') + 1;
+        var levelOne = await GetPrice(pricesApi, item[..levelIndex] + "1");
+        return levelOne?.Median * int.Parse(item[levelIndex..]);
+    }
+
+    internal static async Task<PriceSumary> GetPrice(IPricesApi api, string item, Dictionary<string, string> filters = null)
+    {
         try
         {
-            var price = await pricesApi.ApiItemPriceItemTagGetAsync(item, filters);
-            if (price == null && filters != null)
-                price = await pricesApi.ApiItemPriceItemTagGetAsync(item);
-            if (price?.Max != 0 || !item.StartsWith("ENCHANTMENT"))
-                return price?.Median;
-
-            var levelIndex = item.LastIndexOf('_') + 1;
-            var levelOne = await pricesApi.ApiItemPriceItemTagGetAsync(item[..levelIndex] + "1");
-            return levelOne?.Median * int.Parse(item[levelIndex..]);
+            var price = await api.ApiItemPriceItemTagGetAsync(item, filters);
+            return price?.Median > 0 ? price : null;
         }
         catch (Exception e) when (ProfitChangeService.IsItemNotFound(e))
         {

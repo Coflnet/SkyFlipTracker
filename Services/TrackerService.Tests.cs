@@ -470,15 +470,17 @@ public class TrackerServiceTests
     /// <summary>
     /// The sinker sold before the rod: storing the rod flip replaces the part's ghost purchase.
     /// </summary>
-    [Test]
-    public async Task RemovedRodPartSoldBeforeRodIsRepriced()
+    [TestCase(FlipFlags.DifferentBuyer, -60_881L)]
+    [TestCase(FlipFlags.DifferentBuyer | FlipFlags.UncertainCost, 0L)]
+    public async Task RemovedRodPartSoldBeforeRodIsRepriced(FlipFlags flags, long expectedProfit)
     {
         var savedFlips = new List<PastFlip>();
         var ghost = new PastFlip
         {
-            Flipper = Guid.Parse(RodPartOwner), ItemTag = "STINGY_SINKER", Uid = 7, Flags = FlipFlags.DifferentBuyer,
+            Flipper = Guid.Parse(RodPartOwner), ItemTag = "STINGY_SINKER", Uid = 7, Flags = flags,
             PurchaseAuctionId = Guid.Parse(StandalonePartSale), PurchaseCost = 3_900_000, PurchaseTime = RodPartSoldAt.AddDays(-2),
-            SellAuctionId = Guid.Parse(RodPartSell().Uuid), SellPrice = 3_382_998, SellTime = RodPartSoldAt, Profit = -585_861,
+            SellAuctionId = Guid.Parse(RodPartSell().Uuid), SellPrice = 3_382_998, SellTime = RodPartSoldAt,
+            Profit = flags.HasFlag(FlipFlags.UncertainCost) ? 0 : -585_861,
             ProfitChanges = new List<PastFlip.ProfitChange> { new("ah tax", -68_859) }
         };
         var tracker = RodPartTracker(savedFlips, new[] { ghost }, (RodPurchase, LinkedRodNbt));
@@ -488,8 +490,8 @@ public class TrackerServiceTests
         var part = savedFlips.Should().ContainSingle(f => f.ItemTag == "STINGY_SINKER").Subject;
         part.PurchaseCost.Should().Be(3_375_020);
         part.PurchaseAuctionId.Should().Be(Guid.Parse(RodPurchase));
-        part.Profit.Should().Be(3_382_998 - 3_375_020 - 68_859);
-        part.Flags.Should().NotHaveFlag(FlipFlags.DifferentBuyer);
+        part.Profit.Should().Be(expectedProfit);
+        part.Flags.Should().Be(flags & ~FlipFlags.DifferentBuyer);
     }
 
     /// <summary>
