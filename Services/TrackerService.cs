@@ -28,6 +28,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
         private readonly ILogger<TrackerService> logger;
         private static readonly TimeSpan RodCreditWindow = TimeSpan.FromDays(14);
         private readonly IAuctionsApi auctionsApi;
+        private static readonly AuctionJson auctionJson = new(dev.Logger.Factory.CreateLogger<AuctionJson>());
         private readonly FlipSumaryEventProducer flipSumaryEventProducer;
         private readonly IServiceScopeFactory scopeFactory;
         private readonly ProfitChangeService profitChangeService;
@@ -302,7 +303,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             var auctions = await Task.WhenAll(toRefresh.Select(async a =>
             {
                 var originalResp = await auctionsApi.ApiAuctionAuctionUuidGetWithHttpInfoAsync(a.ToString("N"));
-                return JsonConvert.DeserializeObject<ApiSaveAuction>(originalResp.RawContent);
+                return auctionJson.Read(originalResp.RawContent);
             }));
             logger.LogInformation("Refreshing flips {auctions}", JsonConvert.SerializeObject(auctions));
             await IndexCassandra(auctions, true);

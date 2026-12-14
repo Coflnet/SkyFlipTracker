@@ -855,7 +855,7 @@ public class ProfitChangeService
                 foreach (var (tag, count) in new[] { (raw.Material, raw.Amount), (raw.Material2, raw.Amount2),
                     (raw.Material3, raw.Amount3), (raw.Material4, raw.Amount4) })
                     if (tag != null && count > 0)
-                        yield return await priceProvider.CostOf(tag, materialTitle, count);
+                        yield return await priceProvider.CostOf(GetKatMaterialTag(tag), materialTitle, count);
             }
             else
                 baseCost = cost.CoreData.Cost;
@@ -873,6 +873,15 @@ public class ProfitChangeService
         }
 
     }
+
+    private static string GetKatMaterialTag(string tag) => tag switch
+    {
+        "RAW_RABBIT" => "RABBIT",
+        "ENCHANTED_RAW_PORKCHOP" => "ENCHANTED_PORK",
+        "BLOCK_OF_GOLD" => "GOLD_BLOCK",
+        "JUNGLE_WOOD" => "LOG:3",
+        _ => tag
+    };
 
     private int ParsePetLevel(string itemName)
     {

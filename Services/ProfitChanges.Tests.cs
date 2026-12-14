@@ -314,6 +314,62 @@ public class ProfitChangeTests
         Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(-800));
     }
 
+    [TestCase("PET_RABBIT", Core.Tier.COMMON, "RAW_RABBIT", "RABBIT", 512)]
+    [TestCase("PET_PIGMAN", Core.Tier.COMMON, "ENCHANTED_RAW_PORKCHOP", "ENCHANTED_PORK", 16)]
+    [TestCase("PET_BEE", Core.Tier.UNCOMMON, "BLOCK_OF_GOLD", "GOLD_BLOCK", 128)]
+    [TestCase("PET_OCELOT", Core.Tier.COMMON, "JUNGLE_WOOD", "LOG:3", 512)]
+    public async Task HistoricalKatRecipePricesCanonicalMaterial(string pet, Core.Tier from, string alias, string tag, int count)
+    {
+        var buy = CreateAuction(pet, "[Lvl 1] Pet", tier: from);
+        var sell = CreateAuction(pet, "[Lvl 1] Pet", tier: from + 1);
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default))
+            .ReturnsAsync(() => new() { Median = 0 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(alias, null, 0, default))
+            .ThrowsAsync(new Coflnet.Sky.Api.Client.Client.ApiException(404, "{\"slug\":\"item_not_found\"}"));
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(tag, null, 0, default))
+            .ReturnsAsync(() => new() { Median = 100 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label.StartsWith("Kat materials for")).Amount, Is.EqualTo(-100L * count));
+    }
+
+    [Test]
+    public async Task MissingMarketPriceUsesAvailableCraftCost()
+    {
+        var factory = new PriceProviderFactory(playerapi.Object, pricesApi.Object, craftsApi.Object, auctionsApi.Object,
+            bazaarApi.Object, NullLogger<PriceProviderFactory>.Instance);
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "MUTTON", CraftCost = 25 } });
+
+        var cost = await factory.Create(new Core.SaveAuction()).CostOf("MUTTON", "Kat materials", 16);
+
+        Assert.That(cost.Amount, Is.EqualTo(-400));
+    }
+
+    [Test]
+    public async Task MissingKatMaterialPriceKeepsOtherCosts()
+    {
+        var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.RARE);
+        var sell = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep");
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult>());
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(new List<Crafts.Client.Model.KatUpgradeCost>
+        {
+            new() { Name = "Sheep", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 25_000,
+                Material = "UNKNOWN_MATERIAL", Amount = 8, Material2 = "MUTTON", Amount2 = 16 }
+        });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("UNKNOWN_MATERIAL", null, 0, default))
+            .ThrowsAsync(new Coflnet.Sky.Api.Client.Client.ApiException(404, "{\"slug\":\"item_not_found\"}"));
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("MUTTON", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 100 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC (UNKNOWN_MATERIAL price unavailable)").Amount, Is.Zero);
+        Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC").Amount, Is.EqualTo(-1_600));
+        Assert.That(changes.Single(c => c.Label == "Kat cost for EPIC").Amount, Is.EqualTo(-24_925));
+    }
+
     [Test]
     public async Task KatRecipeIncludesEveryMaterialOnce()
     {

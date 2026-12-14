@@ -52,6 +52,38 @@ public class TrackerServiceTests
         buy.Enchantments[0].Level.Should().Be(5);
     }
 
+    [TestCase("None")]
+    [TestCase("marshy")]
+    [TestCase("lively")]
+    [TestCase("slimy")]
+    public void DecemberAuctionValuesKeepTheirIdentity(string reforge)
+    {
+        var json = $$"""{"reforge":"{{reforge}}","enchantments":[{"type":"butcher","level":4}]}""";
+        var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(json);
+        buy.Reforge.ToString().Should().Be(reforge);
+        buy.Enchantments.Single().Type.ToString().Should().Be("butcher");
+    }
+
+    [Test]
+    public void UnknownAuctionEnumsWarnOnceAndKeepOtherFields()
+    {
+        var logger = new CapturingLogger<TrackerService>();
+        var reader = new AuctionJson(logger);
+        const string json = """
+            {"reforge":"future","tier":"rare","enchantments":[{"type":"future","level":4},{"type":"growth","level":5}]}
+            """;
+        reader.Read(json);
+        var buy = reader.Read(json);
+
+        buy.Reforge.Should().Be(ItemReferences.Reforge.Unknown);
+        buy.Tier.Should().Be(Tier.RARE);
+        buy.Enchantments.Select(e => e.Type).Should().Equal(Enchantment.EnchantmentType.unknown, Enchantment.EnchantmentType.growth);
+        buy.Enchantments[0].Level.Should().Be(4);
+        logger.Entries.Should().HaveCount(2);
+        reader.Read("""{"reforge":9999}""").Reforge.Should().Be(ItemReferences.Reforge.Unknown);
+        Assert.Throws<JsonReaderException>(() => reader.Read("""{"count":"invalid"}"""));
+    }
+
     /// <summary>
     /// Verifies that unavailable estimates fall back across every item in a multi-item trade.
     /// </summary>

@@ -4,6 +4,7 @@ using Coflnet.Sky.Crafts.Client.Api;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Api.Client.Api;
 using Coflnet.Sky.Api.Client.Model;
+using Microsoft.Extensions.Logging;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
@@ -15,8 +16,10 @@ public class PriceProvider : IPriceProvider
     private readonly Dictionary<string, double> priceCache;
     private readonly IAuctionsApi auctionsApi;
     private readonly Core.SaveAuction auction;
+    private readonly ILogger logger;
 
-    public PriceProvider(IPlayerApi playerApi, IPricesApi pricesApi, Core.SaveAuction auction, IAuctionsApi auctionsApi, ICraftsApi craftsApi, Dictionary<string, double> prices)
+    public PriceProvider(IPlayerApi playerApi, IPricesApi pricesApi, Core.SaveAuction auction, IAuctionsApi auctionsApi,
+        ICraftsApi craftsApi, Dictionary<string, double> prices, ILogger logger)
     {
         this.playerApi = playerApi;
         this.pricesApi = pricesApi;
@@ -24,6 +27,7 @@ public class PriceProvider : IPriceProvider
         this.auctionsApi = auctionsApi;
         this.craftsApi = craftsApi;
         this.priceCache = prices;
+        this.logger = logger;
     }
 
 
@@ -74,8 +78,20 @@ public class PriceProvider : IPriceProvider
         }
         filters?.Remove("EndAfter");
         filters?.Remove("tag");
+        try
+        {
+            return await GetMarketCost(item, title, amount, filters);
+        }
+        catch (System.Exception e) when (ProfitChangeService.IsItemNotFound(e))
+        {
+            logger.LogWarning("Price unavailable for {Item} (item_not_found), using zero for {Title}", item, title);
+            return new PastFlip.ProfitChange($"{title} ({item} price unavailable)", 0L);
+        }
+    }
+
+    private async Task<PastFlip.ProfitChange> GetMarketCost(string item, string title, long amount, Dictionary<string, string> filters)
+    {
         var itemPrice = await pricesApi.ApiItemPriceItemTagGetAsync(item, filters);
-        long median = 0;
         if (itemPrice == null && filters != null)
         {
             // try without filters (tests mock default calls with null filters)
@@ -87,35 +103,17 @@ public class PriceProvider : IPriceProvider
             try
             {
                 var allCrafts = await BulkFetchGate.Shared.Run(() => craftsApi.GetAllAsync());
-                var craft = allCrafts.FirstOrDefault(c => c.ItemId == item);
-                if (craft != null && craft.CraftCost != null)
-                {
-                    median = (long)craft.CraftCost;
-                }
-                else
-                {
-                    Console.WriteLine($"PriceProvider: missing price for {item}");
-                    return new PastFlip.ProfitChange()
-                    {
-                        Label = title,
-                        Amount = 0
-                    };
-                }
+                var craftCost = allCrafts.FirstOrDefault(c => c.ItemId == item)?.CraftCost;
+                if (craftCost != null)
+                    return new(title, -(long)craftCost * amount);
             }
-            catch (System.Exception)
+            catch (System.Exception e)
             {
-                Console.WriteLine($"PriceProvider: missing price for {item}");
-                return new PastFlip.ProfitChange()
-                {
-                    Label = title,
-                    Amount = 0
-                };
+                logger.LogWarning(e, "Could not load craft cost for {Item}", item);
             }
+            return new(title, 0L);
         }
-        else
-        {
-            median = itemPrice.Median;
-        }
+        long median = itemPrice.Median;
         if (itemPrice.Max == 0 && item.StartsWith("ENCHANTMENT"))
         {
             // get lvl 1 and scale up, sample ENCHANTMENT_ULTIMATE_CHIMERA_4
