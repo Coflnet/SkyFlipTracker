@@ -19,7 +19,10 @@ internal sealed class AuctionJson(ILogger logger) : DefaultContractResolver
     {
         var property = base.CreateProperty(member, serialization);
         if (property.PropertyType.IsEnum && property.Converter is StringEnumConverter)
+        {
+            property.NullValueHandling = NullValueHandling.Ignore;
             property.Converter = converter;
+        }
         return property;
     }
 

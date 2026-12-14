@@ -209,10 +209,10 @@ public class ProfitChangeService
         if (IsAuction(sell)) // no fees on trades
             yield return GetAhTax(sell.HighestBidAmount, sell.StartingBid, sell.End);
         var priceProvider = priceProviderFactory.Create(sell);
-        if (IsNotcaluclateable(sell))
-            yield break;
         foreach (var warning in GetValuationWarnings(buy, sell))
             yield return warning;
+        if (IsNotcaluclateable(sell))
+            yield break;
         if (buy.Tag != sell.Tag && !sell.Tag.EndsWith("_WISP"))
         {
             await foreach (var item in GetCraftCosts(buy, sell, priceProvider))

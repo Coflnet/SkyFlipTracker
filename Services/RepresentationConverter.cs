@@ -255,8 +255,8 @@ public class RepresentationConverter
             Level = (byte)e.Value
         }).ToList() ?? new();
         auction.Tier = Enum.TryParse<Tier>(i.ExtraAttributes.FirstOrDefault(a => a.Key == "tier").Value?.ToString() ?? "", out var tier) ? tier : Tier.UNKNOWN;
-        auction.Reforge = Enum.TryParse<ItemReferences.Reforge>(i.ExtraAttributes.FirstOrDefault(a => a.Key == "modifier").Value?.ToString() ?? "", out var reforge) ? reforge : ItemReferences.Reforge.Unknown;
-        i.ExtraAttributes.Remove("modifier");
+        if (i.ExtraAttributes.Remove("modifier", out var modifier) && modifier != null)
+            auction.Reforge = Enum.TryParse<ItemReferences.Reforge>(modifier.ToString(), out var reforge) ? reforge : ItemReferences.Reforge.Unknown;
         auction.SetFlattenedNbt(NBT.FlattenNbtData(NBT.FromDeserializedJson(i.ExtraAttributes)));
         // Auction NBT uses hpc for the potato book count.
         if (auction.FlatenedNBT.TryGetValue("hot_potato_count", out var hpc))

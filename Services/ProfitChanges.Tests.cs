@@ -549,6 +549,35 @@ public class ProfitChangeTests
         Assert.That(cost.Amount, Is.EqualTo(-123));
     }
 
+    [TestCase("future", 0, Models.FlipFlags.UncertainCost)]
+    [TestCase("EPIC", 2_608_800, Models.FlipFlags.None)]
+    public async Task GiftTalismanChecksPurchaseRarity(string tier, long profit, Models.FlipFlags flags)
+    {
+        var sell = CreateAuction("PURPLE_GIFT_TALISMAN", highestBidAmount: 13_000_000);
+
+        var flip = await IndexAuction(sell, buyTier: tier);
+
+        flip.Profit.Should().Be(profit);
+        flip.Flags.Should().Be(flags);
+        flip.ProfitChanges.Any(c => c.Label.Contains("Unknown rarity")).Should().Be(flags == Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label == "ah tax" && c.Amount == -391_200);
+    }
+
+    [TestCase("PURPLE_GIFT_TALISMAN")]
+    [TestCase(null)]
+    public async Task SkippedUpgradesStillCheckPurchaseAndSale(string tag)
+    {
+        var buy = CreateAuction(tag);
+        buy.Reforge = Core.ItemReferences.Reforge.Unknown;
+        var sell = CreateAuction(tag);
+        sell.Enchantments.Add(new(Enchant.unknown, 1));
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains("Unknown reforge"));
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains("Unknown enchantment"));
+    }
+
     [TestCase("future", "None", "EPIC", "Unknown reforge")]
     [TestCase("None", "future", "EPIC", "Unknown reforge")]
     [TestCase("None", "None", "future", "Unknown rarity")]
@@ -739,7 +768,7 @@ public class ProfitChangeTests
     }
 
     private async Task<PastFlip> IndexAuction(Core.SaveAuction sell, string buyReforge = "None", Dictionary<string, string> buyNbt = null,
-        List<Core.Enchantment> buyEnchants = null, DateTime? soldAt = null)
+        List<Core.Enchantment> buyEnchants = null, DateTime? soldAt = null, string buyTier = "EPIC")
     {
         sell.Uuid = Guid.NewGuid().ToString("N");
         sell.AuctioneerId = Guid.NewGuid().ToString("N");
@@ -754,7 +783,7 @@ public class ProfitChangeTests
         {
             purchase.Uuid, tag = sell.Tag, sell.ItemName, end = purchase.Timestamp, auctioneerId = purchase.Seller,
             highestBidAmount = purchase.HighestBid, bids = new[] { new { bidder = purchase.Buyer } },
-            reforge = buyReforge, tier = "EPIC", flatNbt = buyNbt, enchantments = buyEnchants
+            reforge = buyReforge, tier = buyTier, flatNbt = buyNbt, enchantments = buyEnchants
         });
         auctionsApi.Setup(a => a.ApiAuctionAuctionUuidGetWithHttpInfoAsync(purchase.Uuid, 0, It.IsAny<System.Threading.CancellationToken>()))
             .ReturnsAsync(new Api.Client.Client.ApiResponse<ColorSaveAuction>(System.Net.HttpStatusCode.OK, new(), null, json));

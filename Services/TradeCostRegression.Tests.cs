@@ -21,6 +21,38 @@ public class TradeCostRegressionTests
     private static readonly DateTime Sold = new(2026, 9, 9, 22, 31, 55, 738);
     private const long Coins = 1000001;
 
+    [TestCase(true, 12_748_799)]
+    [TestCase(false, 14_999_999)]
+    public async Task UnreforgedBalTradePurchaseKeepsMeasuredProfit(bool auction, long expected)
+    {
+        var trade = CreateTrade(60_000_000, [BundleBuy.Single(i => i.Tag == "PET_BAL")], (_, _) => 0);
+        var sell = Sale(trade, 0, 75_000_000);
+        if (auction)
+        {
+            sell.Uuid = Guid.NewGuid().ToString("N");
+            sell.Reforge = ItemReferences.Reforge.None;
+        }
+        var changes = new ProfitChangeService(null, null, null, NullLogger<ProfitChangeService>.Instance,
+            null, null, null, Mock.Of<IPriceProviderFactory>(), null);
+
+        var flip = (await IndexSales(trade, [sell], null, changes)).Single();
+
+        Assert.That(flip.PurchaseCost, Is.EqualTo(60_000_000));
+        Assert.That(ProfitMetricProjection.MeasuredProfit(flip), Is.EqualTo(expected));
+        Assert.That(flip.Flags.HasFlag(FlipFlags.UncertainCost), Is.False);
+    }
+
+    [TestCase(null, ItemReferences.Reforge.None)]
+    [TestCase("future", ItemReferences.Reforge.Unknown)]
+    [TestCase("withered", ItemReferences.Reforge.withered)]
+    public void TradeModifierDistinguishesNullFromUnknown(string modifier, ItemReferences.Reforge expected)
+    {
+        var converter = new RepresentationConverter(NullLogger<RepresentationConverter>.Instance, null);
+        var auction = converter.FromItemRepresent(new() { ExtraAttributes = new() { ["modifier"] = modifier } });
+
+        Assert.That(auction.Reforge, Is.EqualTo(expected));
+    }
+
     [Test]
     public void FromItemRepresentIncludesPotatoBookAlias()
     {
