@@ -738,12 +738,11 @@ public class ProfitChangeService
             return PastFlip.ProfitChange.Unavailable(label, sellTag);
 
         // Cap the unit price before scaling either side of the upgrade.
-        var capped = sellFive <= levelTwo * 8;
-        var unit = capped ? sellFive.Value / 8d : levelTwo.Value;
+        var unit = sellFive <= levelTwo * 8 ? sellFive.Value / 8d : levelTwo.Value;
         var sellValue = Math.Pow(2, sellLevel - 2) * unit;
         var buyValue = Math.Pow(2, baseLevel - 2) * unit;
-        if (!capped && baseLevel < 5 && buyFive.HasValue)
-            buyValue = Math.Min(buyValue, buyFive.Value / 2);
+        if (baseLevel < 5 && buyFive.HasValue)
+            buyValue = Math.Min(buyValue, buyFive.Value / 2d);
         if (buyFive.HasValue || sellFive.HasValue)
             buyValue = Math.Min(buyValue, sellValue);
         return new(label, -(long)(sellValue - buyValue));

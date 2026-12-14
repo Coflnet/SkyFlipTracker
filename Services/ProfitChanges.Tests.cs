@@ -860,7 +860,7 @@ public class ProfitChangeTests
 
     [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000)]
     [TestCase("mana_pool", "AURORA_CHESTPLATE", "5", -10_000_000, 20_000_000)]
-    [TestCase("mana_pool", "AURORA_CHESTPLATE", "4", -15_000_000, 2_000_000)]
+    [TestCase("mana_pool", "AURORA_CHESTPLATE", "4", -19_000_000, 2_000_000)]
     [TestCase("mana_pool", "ATTRIBUTE_SHARD", "4", -15_000_000)]
     [TestCase("breeze", "HOT_AURORA_CHESTPLATE", "5", -10_000_000)]
     public async Task AttributeUpgradeUsesDestinationCapOnBothSides(string original, string quoteTag, string level, long expected, long sourceFive = 0)
@@ -876,6 +876,33 @@ public class ProfitChangeTests
             .ReturnsAsync(() => new() { Median = 10_000_000 });
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "5" } }, 0, default))
             .ReturnsAsync(() => new() { Median = sourceFive });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Single(c => c.Label == "Cost for mana_pool lvl 6").Amount.Should().Be(expected);
+    }
+
+    [TestCase("AURORA_CHESTPLATE", 15_999_999, -23_999_998)]
+    [TestCase("AURORA_CHESTPLATE", 16_000_000, -24_000_000)]
+    [TestCase("AURORA_CHESTPLATE", 16_000_001, -24_000_000)]
+    [TestCase("HOT_AURORA_CHESTPLATE", 15_999_999, -26_999_998)]
+    [TestCase("HOT_AURORA_CHESTPLATE", 16_000_000, -27_000_000)]
+    [TestCase("HOT_AURORA_CHESTPLATE", 16_000_001, -27_000_000)]
+    public async Task AttributeUpgradeIsContinuousAtLevelFiveCap(string sellTag, long destinationFive, long expected)
+    {
+        var buy = CreateAuction("AURORA_CHESTPLATE");
+        var sell = CreateAuction(sellTag);
+        buy.FlatenedNBT["mana_pool"] = "4";
+        sell.FlatenedNBT["mana_pool"] = "6";
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => []);
+        MissingPrice("ATTRIBUTE_SHARD");
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "2" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = 2_000_000 });
+        if (buy.Tag != sell.Tag)
+            pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { "mana_pool", "5" } }, 0, default))
+                .ReturnsAsync(() => new() { Median = 10_000_000 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "mana_pool", "5" } }, 0, default))
+            .ReturnsAsync(() => new() { Median = destinationFive });
 
         var changes = await service.GetChanges(buy, sell);
 
