@@ -84,6 +84,19 @@ public class TrackerServiceTests
         Assert.Throws<JsonReaderException>(() => reader.Read("""{"count":"invalid"}"""));
     }
 
+    [Test]
+    public void UnknownAuctionWarningsAreBoundedPerEnum()
+    {
+        var logger = new CapturingLogger<TrackerService>();
+        var reader = new AuctionJson(logger);
+        for (var i = 0; i < 100; i++)
+            reader.Read($$"""{"reforge":"future{{i}}"}""").Reforge.Should().Be(ItemReferences.Reforge.Unknown);
+
+        logger.Entries.Should().HaveCount(32);
+        reader.Read("""{"tier":"future"}""").Tier.Should().Be(Tier.UNKNOWN);
+        logger.Entries.Should().HaveCount(33);
+    }
+
     /// <summary>
     /// Verifies that unavailable estimates fall back across every item in a multi-item trade.
     /// </summary>

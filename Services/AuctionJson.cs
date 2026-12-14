@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Reflection;
 using Coflnet.Sky.Core;
 using Microsoft.Extensions.Logging;
@@ -26,7 +25,17 @@ internal sealed class AuctionJson(ILogger logger) : DefaultContractResolver
 
     private sealed class AuctionEnumConverter(ILogger logger) : StringEnumConverter
     {
-        private readonly ConcurrentDictionary<(Type, string), byte> reported = new();
+        private readonly Dictionary<Type, HashSet<string>> reported = new();
+
+        private bool ShouldWarn(Type type, string value)
+        {
+            lock (reported)
+            {
+                if (!reported.TryGetValue(type, out var values))
+                    reported[type] = values = new();
+                return values.Count < 32 && values.Add(value);
+            }
+        }
 
         public override object ReadJson(JsonReader reader, Type type, object existingValue, JsonSerializer serializer)
         {
@@ -36,7 +45,7 @@ internal sealed class AuctionJson(ILogger logger) : DefaultContractResolver
             var value = reader.Value.ToString();
             if (Enum.TryParse(type, value, true, out var parsed) && Enum.IsDefined(type, parsed))
                 return parsed;
-            if (reported.TryAdd((type, value), 0))
+            if (ShouldWarn(type, value))
                 logger.LogWarning("Unknown auction {EnumType} value {Value}", type.Name, value);
             return type == typeof(ItemReferences.Reforge) ? ItemReferences.Reforge.Unknown : Activator.CreateInstance(type);
         }

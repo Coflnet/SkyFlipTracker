@@ -32,8 +32,7 @@ public class ProfitChangeService
     private HypixelItemService hypixelItemService;
     private IPriceProviderFactory priceProviderFactory;
     private IAuctionsApi auctionsApi;
-    // Item tier/category is static per tag; cache it process-wide (service is a singleton) to avoid a
-    // network round-trip per unknown-tier auction - that lookup was a multi-second outlier in tracing.
+    // Cache base rarity by tag to avoid repeated item lookups on craft upgrades.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, Items.Client.Model.Item> itemMetadataCache = new();
     private string[] CrisonArmor = new string[] { "CRIMSON", "TERROR", "AURORA", "FERVOR", "HOLLOW" };
     private static readonly Dictionary<Core.Enchantment.EnchantmentType, long> NpcEnchantPrices = new()
@@ -117,7 +116,8 @@ public class ProfitChangeService
             return new PastFlip.ProfitChange()
             {
                 Label = label,
-                Amount = g.Sum(l => l.Amount)
+                Amount = g.Sum(l => l.Amount),
+                PriceUnavailable = g.Any(l => l.PriceUnavailable)
             };
         }).ToList();
     }
@@ -129,40 +129,22 @@ public class ProfitChangeService
         var priceProvider = priceProviderFactory.Create(sell);
         if (IsNotcaluclateable(sell))
             yield break;
-        if (buy.Tier == Core.Tier.UNKNOWN)
-        {
-            var itemMetadata = await GetItemMetadata(buy.Tag);
-            buy.Tier = (Core.Tier)itemMetadata.Tier;
-        }
-        if (sell.Tier == Core.Tier.UNKNOWN)
-        {
-            var itemMetadata = await GetItemMetadata(sell.Tag);
-            sell.Tier = (Core.Tier)itemMetadata.Tier - 1;
-        }
-        var tagOnPurchase = buy.Tag;
-        if (tagOnPurchase != sell.Tag)
+        if (buy.Tier == Core.Tier.UNKNOWN || sell.Tier == Core.Tier.UNKNOWN)
+            yield return PastFlip.ProfitChange.Unavailable("Unknown rarity", sell.Tag);
+        if (buy.Tag != sell.Tag)
         {
             await foreach (var item in GetCraftCosts(buy, sell, priceProvider))
-            {
                 yield return item;
-            }
         }
 
-        if (buy.Tier == Core.Tier.UNKNOWN && IsPet(buy.Tag))
-        {
-            if (Enum.TryParse(buy.FlatenedNBT.Where(l => l.Key == "tier").FirstOrDefault().Value, out Core.Tier tier))
-                buy.Tier = tier;
-            logger.LogInformation($"upgraded rarity to {buy.Tier} of {buy.Uuid} due to pet tier");
-        }
+        if (buy.Tier == Core.Tier.UNKNOWN && IsPet(buy.Tag)
+            && Enum.TryParse(buy.FlatenedNBT.GetValueOrDefault("tier"), out Core.Tier tier))
+            buy.Tier = tier;
         var targetTier = sell.Tier;
-        if (buy.FlatenedNBT.Any(f => f.Key == "heldItem" && f.Value == "PET_ITEM_TIER_BOOST")
-         && !sell.FlatenedNBT.Any(f => f.Key == "heldItem" && f.Value == "PET_ITEM_TIER_BOOST"))
-        {
+        var buyHeldItem = buy.FlatenedNBT.GetValueOrDefault("heldItem");
+        var sellHeldItem = sell.FlatenedNBT.GetValueOrDefault("heldItem");
+        if (buy.Tier != Core.Tier.UNKNOWN && buyHeldItem == "PET_ITEM_TIER_BOOST" && sellHeldItem != buyHeldItem)
             buy.Tier--;
-        }
-
-        var buyHeldItem = buy.FlatenedNBT.FirstOrDefault(f => f.Key == "heldItem").Value;
-        var sellHeldItem = sell.FlatenedNBT.FirstOrDefault(f => f.Key == "heldItem").Value;
 
         if (IsPet(buy.Tag) && buyHeldItem != null && buyHeldItem != sellHeldItem)
         {
@@ -170,7 +152,7 @@ public class ProfitChangeService
             yield return change;
         }
 
-        if ((int)buy.Tier < (int)sell.Tier)
+        if (buy.Tier != Core.Tier.UNKNOWN && buy.Tier < sell.Tier)
             if (IsPet(sell.Tag))
             {
                 await foreach (var item in GetPetRarityUpgrades(buy, sell, priceProvider))
@@ -213,8 +195,6 @@ public class ProfitChangeService
             var parts = itemKey.Split('_');
             var rarity = parts[0];
             var gemValue = await ValueOf(itemKey, $"{rarity} {parts[1]} gem removed");
-            if (gemValue == null)
-                continue;
             gemValue.Amount -= rarity switch
             {
                 "PERFECT" => 500_000,
@@ -237,8 +217,6 @@ public class ProfitChangeService
         foreach (var item in itemsRemoved)
         {
             var removalValue = await ValueOf(item.Value, $"{item.Value} {item.Key} removed");
-            if (removalValue == null)
-                continue;
             if (item.Key == "hook.part" || item.Key == "sinker.part" || item.Key == "line.part")
             {
                 removalValue.Amount -= 5000;
@@ -249,23 +227,21 @@ public class ProfitChangeService
             }
             yield return removalValue;
         }
-        var newEnchantmens = sell.Enchantments?.Where(f => !buy.Enchantments?.Where(e => e.Type == f.Type && f.Level == e.Level).Any() ?? true).ToList();
-        if (newEnchantmens != null)
-            foreach (var item in newEnchantmens)
-            {
-                if (buy.Enchantments.Any(e => e.Type == Core.Enchantment.EnchantmentType.unknown && e.Level == item.Level))
-                    continue; // skip unkown enchants that would match
-                PastFlip.ProfitChange found = await GetCostForEnchant(item, buy, sell);
-                if (found != null)
-                    yield return found;
-            }
-        var reforgeName = sell.Reforge.ToString().ToLower().Replace("_", "");
-        if (sell.Reforge == Core.ItemReferences.Reforge.warped_on_aote)
+        if (buy.Enchantments?.Any(e => e.Type == Core.Enchantment.EnchantmentType.unknown) == true
+            || sell.Enchantments?.Any(e => e.Type == Core.Enchantment.EnchantmentType.unknown) == true)
+            yield return PastFlip.ProfitChange.Unavailable("Unknown enchantment", sell.Tag);
+        foreach (var item in sell.Enchantments ?? [])
         {
-            // special case for alias
-            reforgeName = "aotestone";
+            if (item.Type == Core.Enchantment.EnchantmentType.unknown || buy.Enchantments?.Any(e =>
+                e.Level == item.Level && (e.Type == item.Type || e.Type == Core.Enchantment.EnchantmentType.unknown)) == true)
+                continue;
+            var found = await GetCostForEnchant(item, buy, sell);
+            if (found != null)
+                yield return found;
         }
-        if (buy.Reforge != sell.Reforge && buy.Reforge != ItemReferences.Reforge.Unknown)
+        if (buy.Reforge == ItemReferences.Reforge.Unknown || sell.Reforge == ItemReferences.Reforge.Unknown)
+            yield return PastFlip.ProfitChange.Unavailable("Unknown reforge", sell.Tag);
+        else if (buy.Reforge != sell.Reforge)
         {
             var reforgeItem = mapper.GetReforgeCost(sell.Reforge, sell.Tier);
             if (reforgeItem.Item1 != string.Empty)
@@ -476,36 +452,34 @@ public class ProfitChangeService
             if (item.ItemId == "SKYBLOCK_CHOCOLATE")
             {
                 var chocolateStickCost = await priceProvider.CostOf("NIBBLE_CHOCOLATE_STICK", "Chocolate stick");
-                yield return new PastFlip.ProfitChange($"{count} Chocolate", chocolateStickCost.Amount * count / 250_000_000);
+                yield return chocolateStickCost.PriceUnavailable ? chocolateStickCost
+                    : new PastFlip.ProfitChange($"{count} Chocolate", chocolateStickCost.Amount * count / 250_000_000);
                 continue;
             }
-            PastFlip.ProfitChange change = null;
+            if (count <= 0)
+                continue;
+            var title = $"crafting material {item.ItemId}" + (count > 1 ? $" x{count}" : "");
+            PastFlip.ProfitChange change;
             try
             {
-                if (count > 0)
-                    change = await priceProvider.CostOf(item.ItemId, $"crafting material {item.ItemId}" + (count > 1 ? $" x{count}" : ""), count);
+                change = await priceProvider.CostOf(item.ItemId, title, count);
             }
-            catch (System.Exception e) when (IsItemNotFound(e))
+            catch (Exception e)
             {
-                // an item the api does not know has no price, so it adds no cost
-                logger.LogDebug("no craft cost for unknown item {item}", item.ItemId);
+                logger.LogError(e, "Could not find craft cost for {Item}", item.ItemId);
+                change = PastFlip.ProfitChange.Unavailable(title, item.ItemId);
             }
-            catch (System.Exception e)
-            {
-                logger.LogError(e, $"could not find craft cost for {item.ItemId}");
-            }
-            if (change != null && change.Amount != 0)
+            if (change.Amount != 0 || change.PriceUnavailable)
                 yield return change;
         }
+        if (buy.Tier == Core.Tier.UNKNOWN || buy.Tier >= sell.Tier)
+            yield break;
         var itemMetadata = await GetItemMetadata(sell.Tag);
-        if ((int)buy.Tier < (int)sell.Tier)
+        if ((int)sell.Tier + 1 == (int)itemMetadata.Tier.Value)
         {
-            if ((int)sell.Tier + 1 == (int)itemMetadata.Tier.Value)
-            {
-                // the rarity upgraded due to craft
-                buy.Tier++;
-                logger.LogInformation($"upgraded rarity of {buy.Uuid} due to craft");
-            }
+            // the rarity upgraded due to craft
+            buy.Tier++;
+            logger.LogInformation($"upgraded rarity of {buy.Uuid} due to craft");
         }
     }
 
@@ -589,37 +563,9 @@ public class ProfitChangeService
         }
         if (item.Key == "exp")
         {
-            var endLevel = "100";
-            var maxExpForPet = ExpPetMaxLevel;
-            if (sell.Tag == "PET_GOLDEN_DRAGON")
-            {
-                endLevel = "200";
-                maxExpForPet = ExpMaxLevelGoldenDragon;
-            }
-            var level1Cost = await pricesApi.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "PetLevel", "1" }, { "Rarity", "LEGENDARY" } });
-            var level100Cost = await pricesApi.ApiItemPriceItemTagGetAsync(sell.Tag,
-                    new() { { "PetLevel", endLevel }, { "Rarity", "LEGENDARY" }, { "PetItem", "NOT_TIER_BOOST" } }) ?? new();
-            var perExpCost = (float)((level100Cost?.Median ?? 10) - (level1Cost?.Median ?? 0)) / maxExpForPet;
-            var currentExp = ParseFloat(item.Value);
-            float addedExp = Math.Min(currentExp, maxExpForPet) - ParseFloat(valueOnBuy.Value ?? "0");
-            if (sell.Tag.EndsWith("_WISP"))
-            {
-                // can get exp with hypergolic gabagool
-                var gabagoolCost = await pricesApi.ApiItemPriceItemTagGetAsync("HYPERGOLIC_GABAGOOL");
-                perExpCost = Math.Min(perExpCost, gabagoolCost.Median / 3276800);
-                if (buy.Tier < Core.Tier.RARE && sell.Tier >= Core.Tier.RARE)
-                    addedExp += 2055220; // exp to get uncommon to lvl 80 and upgrade
-                if (buy.Tier < Core.Tier.EPIC && sell.Tier >= Core.Tier.EPIC)
-                    addedExp += 2957665; // exp to get rare to lvl 80 and upgrade
-                if (buy.Tier < Core.Tier.LEGENDARY && sell.Tier >= Core.Tier.LEGENDARY)
-                    addedExp += 4234500; // exp to get epic to lvl 80 and upgrade
-            }
-            if (addedExp > 0)
-                yield return new PastFlip.ProfitChange()
-                {
-                    Label = $"Exp cost for {addedExp} exp",
-                    Amount = -(long)(perExpCost * addedExp)
-                };
+            var expCost = await GetPetExpCost(buy, sell, ParseFloat(item.Value), ParseFloat(valueOnBuy.Value ?? "0"));
+            if (expCost != null)
+                yield return expCost;
         }
         if (Constants.AttributeKeys.Contains(item.Key))
         {
@@ -645,15 +591,20 @@ public class ProfitChangeService
             var sellLevel = ParseFloat(item.Value);
             var difference = sellLevel - baseLevel;
             var basedOnLvl2 = 2;
-            var attributeShardCost = await pricesApi.ApiItemPriceItemTagGetAsync("ATTRIBUTE_SHARD", new() { { item.Key, basedOnLvl2.ToString() } });
-            var costOfLvl2 = await pricesApi.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { item.Key, basedOnLvl2.ToString() } });
-            var level2Cost = costOfLvl2?.Median ?? attributeShardCost?.Median ?? 2_000_000;
+            var attributeShardCost = await GetPrice("ATTRIBUTE_SHARD", new() { { item.Key, basedOnLvl2.ToString() } });
+            var costOfLvl2 = await GetPrice(sell.Tag, new() { { item.Key, basedOnLvl2.ToString() } });
+            if (attributeShardCost == null && costOfLvl2 == null)
+            {
+                yield return PastFlip.ProfitChange.Unavailable($"Cost for {item.Key} lvl {item.Value}", sell.Tag);
+                yield break;
+            }
+            var level2Cost = costOfLvl2?.Median ?? attributeShardCost.Median;
             if (level2Cost == 0)
                 level2Cost = 2_000_000;
             if (buy.Tag != sell.Tag)
             {
                 // check for other tag
-                var costOfLvl2Other = await pricesApi.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { item.Key, basedOnLvl2.ToString() } });
+                var costOfLvl2Other = await GetPrice(buy.Tag, new() { { item.Key, basedOnLvl2.ToString() } });
                 if (costOfLvl2Other?.Median > 0)
                     level2Cost = costOfLvl2Other.Median;
             }
@@ -668,11 +619,11 @@ public class ProfitChangeService
             if (sellLevel > 5)
             {
                 // check for higher level
-                var costOfLvl5 = await pricesApi.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { item.Key, "5" } });
+                var costOfLvl5 = await GetPrice(sell.Tag, new() { { item.Key, "5" } });
                 var needed = Math.Pow(2, sellLevel - 5);
                 if (costOfLvl5?.Median > 0)
                     sellValue = Math.Min(needed * (costOfLvl5?.Median ?? int.MaxValue), sellValue);
-                var costOfLvl5Other = await pricesApi.ApiItemPriceItemTagGetAsync(buy.Tag, new() { { item.Key, "5" } });
+                var costOfLvl5Other = await GetPrice(buy.Tag, new() { { item.Key, "5" } });
                 if (baseLevel < 5 && costOfLvl5Other?.Median > 0)
                 {
                     buyValue = Math.Min(buyValue, costOfLvl5Other.Median / 2);
@@ -783,7 +734,8 @@ public class ProfitChangeService
         List<Crafts.Client.Model.KatUpgradeResult> allCosts = [];
         List<Crafts.Client.Model.KatUpgradeCost> rawCosts = null;
         // A sale before 0.28 cannot have used the new recipes. The actual upgrade timestamp isn't recorded.
-        if (sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc))
+        var historical = sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc);
+        if (historical)
             rawCosts = BeforePetRework.Value;
         else
             allCosts = await BulkFetchGate.Shared.Run(() => katApi.GetAllKatAsync(0, default))
@@ -798,7 +750,7 @@ public class ProfitChangeService
                 && (int)c.CoreData.BaseRarity == i && (int)c.TargetRarity == (int)target);
             var tierName = target.ToString();
             var materialTitle = $"Kat materials for {tierName}";
-            int baseCost;
+            var recipe = cost?.CoreData;
             var useRecipe = cost == null || cost.MaterialCost >= 1_000_000 || level > 2;
             if (useRecipe)
             {
@@ -843,36 +795,51 @@ public class ProfitChangeService
                     continue;
                 }
                 rawCosts ??= await BulkFetchGate.Shared.Run(() => katApi.GetUpgradeDataAsync());
-                var raw = rawCosts.FirstOrDefault(c => (int)c.BaseRarity == i
+                recipe = rawCosts.FirstOrDefault(c => (int)c.BaseRarity == i
                     && string.Equals(sell.Tag, "PET_" + c.Name.Replace(' ', '_'), StringComparison.OrdinalIgnoreCase));
-                if (raw == null)
+                if (recipe == null)
                 {
                     // missing price data must not fail the whole flip, treat the upgrade cost as unknown
                     logger.LogWarning("could not find kat cost for tier {tier}({tierName}) and tag {tag} {buy} -> {sell}, skipping cost", i, (Core.Tier)rarityInt, sell.Tag, buy.Uuid, sell.Uuid);
                     continue;
                 }
-                baseCost = raw.Cost;
-                foreach (var (tag, count) in new[] { (raw.Material, raw.Amount), (raw.Material2, raw.Amount2),
-                    (raw.Material3, raw.Amount3), (raw.Material4, raw.Amount4) })
-                    if (tag != null && count > 0)
-                        yield return await priceProvider.CostOf(GetKatMaterialTag(tag), materialTitle, count);
             }
-            else
-                baseCost = cost.CoreData.Cost;
-            var upgradeCost = baseCost * (1.0 - 0.003 * level);
+            var material = historical ? recipe.Material : GetLiveKatPrimaryMaterialTag(sell.Tag, recipe);
+            // The live total was computed with the same incorrect IDs as the recipe.
+            var priceMaterials = useRecipe || material != recipe.Material;
+            if (priceMaterials)
+            {
+                foreach (var (tag, count) in new (string Tag, int Count)[]
+                    { (material, recipe.Amount), (recipe.Material2, recipe.Amount2), (recipe.Material3, recipe.Amount3), (recipe.Material4, recipe.Amount4) }
+                    .Where(m => m.Tag != null && m.Count > 0))
+                    yield return await priceProvider.CostOf(GetKatMaterialTag(tag), materialTitle, count);
+            }
+            var upgradeCost = recipe.Cost * (1.0 - 0.003 * level);
             // The upgrade time is unavailable, so use the recorded sale time on recalculation.
             if (sell.End >= AuraKatStart && sell.End < AuraEnd)
                 upgradeCost *= 1.5;
             if (upgradeCost > 2_000_000)
                 Console.WriteLine($"kat upgrade cost for {tierName} {sell.Tag} {sell.Uuid} is {upgradeCost} at level {level} {JsonConvert.SerializeObject(cost?.CoreData)}");
             yield return new($"Kat cost for {tierName}", (long)-upgradeCost);
-            if (!useRecipe && cost.MaterialCost > 0)
+            if (!priceMaterials && cost.MaterialCost > 0)
                 yield return new(materialTitle, (long)-cost.MaterialCost);
             if (i == (int)Core.Tier.LEGENDARY)
                 break;
         }
 
     }
+
+    // The packaged Sheep recipes used the raw item ID for three enchanted upgrades.
+    private static string GetLiveKatPrimaryMaterialTag(string petTag, Crafts.Client.Model.KatUpgradeCost recipe) =>
+        (petTag, (Core.Tier)recipe.BaseRarity, recipe.Material, recipe.Amount) switch
+        {
+            (_, _, "END_STONE", _) => "ENDER_STONE",
+            (_, _, "RAW_MUTTON", _) => "MUTTON",
+            ("PET_SHEEP", Core.Tier.UNCOMMON, "MUTTON", 8)
+                or ("PET_SHEEP", Core.Tier.RARE, "MUTTON", 16)
+                or ("PET_SHEEP", Core.Tier.EPIC, "MUTTON", 32) => "ENCHANTED_MUTTON",
+            _ => recipe.Material
+        };
 
     private static string GetKatMaterialTag(string tag) => tag switch
     {
@@ -1129,22 +1096,59 @@ public class ProfitChangeService
         return change;
     }
 
-    /// <summary>
-    /// Value of an item, null if no price is known (the caller skips the change instead of failing the flip)
-    /// </summary>
-    private async Task<PastFlip.ProfitChange> ValueOf(string item, string title, int amount = 1)
+    private async Task<PriceSumary> GetPrice(string tag, Dictionary<string, string> filters = null)
     {
-        var price = await pricesApi.ApiItemPriceItemTagGetAsync(item);
-        if (price == null)
+        try
         {
-            logger.LogWarning("could not find price for {item}, skipping {title}", item, title);
+            return await pricesApi.ApiItemPriceItemTagGetAsync(tag, filters);
+        }
+        catch (Exception e) when (IsItemNotFound(e))
+        {
             return null;
         }
-        return new PastFlip.ProfitChange()
+    }
+
+    private async Task<PastFlip.ProfitChange> ValueOf(string item, string title)
+    {
+        var price = await GetPrice(item);
+        var value = price?.Median ?? await PriceProvider.GetCraftCost(craftsApi, item, logger);
+        return value == null ? PastFlip.ProfitChange.Unavailable(title, item)
+            : new(title, (long)value.Value * 98 / 100);
+    }
+
+    private async Task<PastFlip.ProfitChange> GetPetExpCost(Core.SaveAuction buy, Core.SaveAuction sell, float current, float previous)
+    {
+        var goldenDragon = sell.Tag == "PET_GOLDEN_DRAGON";
+        var maxExp = goldenDragon ? ExpMaxLevelGoldenDragon : ExpPetMaxLevel;
+        var addedExp = Math.Min(current, maxExp) - previous;
+        var wisp = sell.Tag.EndsWith("_WISP");
+        if (wisp)
         {
-            Label = title,
-            Amount = (long)price.Median * amount * 98 / 100
-        };
+            if (buy.Tier < Core.Tier.RARE && sell.Tier >= Core.Tier.RARE)
+                addedExp += 2055220; // exp to reach level 80 before each upgrade
+            if (buy.Tier < Core.Tier.EPIC && sell.Tier >= Core.Tier.EPIC)
+                addedExp += 2957665;
+            if (buy.Tier < Core.Tier.LEGENDARY && sell.Tier >= Core.Tier.LEGENDARY)
+                addedExp += 4234500;
+        }
+        if (addedExp <= 0)
+            return null;
+
+        var title = $"Exp cost for {addedExp} exp";
+        var start = await GetPrice(sell.Tag, new() { { "PetLevel", "1" }, { "Rarity", "LEGENDARY" } });
+        var end = await GetPrice(sell.Tag, new() { { "PetLevel", goldenDragon ? "200" : "100" },
+            { "Rarity", "LEGENDARY" }, { "PetItem", "NOT_TIER_BOOST" } });
+        if (start == null || end == null)
+            return PastFlip.ProfitChange.Unavailable(title, sell.Tag);
+        var perExpCost = (float)(end.Median - start.Median) / maxExp;
+        if (wisp)
+        {
+            var gabagool = await GetPrice("HYPERGOLIC_GABAGOOL");
+            if (gabagool == null)
+                return PastFlip.ProfitChange.Unavailable(title, "HYPERGOLIC_GABAGOOL");
+            perExpCost = Math.Min(perExpCost, gabagool.Median / 3276800);
+        }
+        return new(title, -(long)(perExpCost * addedExp));
     }
 }
 
