@@ -1009,6 +1009,27 @@ public class ProfitChangeService
             }
 
             var previous = buy.Enchantments?.FirstOrDefault(e => e.Type == item.Type && e.Level > tableLevel);
+            var startLevel = previous?.Level ?? tableLevel;
+            var baseEnchant = item;
+            long upgradeCost = 0;
+            while (baseEnchant.Level > startLevel && PropertyMapper.EnchantUpgradeItem(baseEnchant) is string upgrade)
+            {
+                var price = prices.GetValueOrDefault(upgrade);
+                if (price is not (> 0 and < 500_000_000))
+                    return Unavailable();
+                upgradeCost += (long)price;
+                baseEnchant = new(item.Type, (byte)(baseEnchant.Level - 1));
+            }
+            if (baseEnchant.Level < item.Level)
+            {
+                // Only buy a base book if neither the purchase nor the table supplies it.
+                var upgradeLabel = $"Enchant {item.Type} from {startLevel} to {item.Level}";
+                if (baseEnchant.Level == startLevel)
+                    return new(upgradeLabel, -upgradeCost);
+                var book = GetEnchantValue(baseEnchant, sell, prices);
+                return book > 0 ? new(upgradeLabel, -upgradeCost - book) : Unavailable();
+            }
+
             var singleLevel = previous?.Level == item.Level - 1 && !Constants.EnchantToAttribute.ContainsKey(item.Type);
             if (singleLevel && IsProbablyCombinable(item))
             {
