@@ -315,6 +315,19 @@ public class ProfitChangeTests
     }
 
     [Test]
+    public async Task MissingMarketPriceUsesAvailableCraftCost()
+    {
+        var factory = new PriceProviderFactory(playerapi.Object, pricesApi.Object, craftsApi.Object, auctionsApi.Object,
+            bazaarApi.Object, NullLogger<PriceProviderFactory>.Instance);
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "MUTTON", CraftCost = 25.75 } });
+
+        var cost = await factory.Create(new Core.SaveAuction()).CostOf("MUTTON", "Kat materials", 16);
+
+        Assert.That(cost.Amount, Is.EqualTo(-412));
+        Assert.That(cost.Label, Is.EqualTo("Kat materials"));
+    }
+
+    [Test]
     public async Task KatRecipeIncludesEveryMaterialOnce()
     {
         var buy = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", tier: Core.Tier.RARE);

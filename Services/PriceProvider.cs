@@ -88,19 +88,10 @@ public class PriceProvider : IPriceProvider
             {
                 var allCrafts = await BulkFetchGate.Shared.Run(() => craftsApi.GetAllAsync());
                 var craft = allCrafts.FirstOrDefault(c => c.ItemId == item);
-                if (craft != null && craft.CraftCost != null)
-                {
-                    median = (long)craft.CraftCost;
-                }
-                else
-                {
-                    Console.WriteLine($"PriceProvider: missing price for {item}");
-                    return new PastFlip.ProfitChange()
-                    {
-                        Label = title,
-                        Amount = 0
-                    };
-                }
+                if (craft?.CraftCost > 0)
+                    return new(title, -(long)(craft.CraftCost * amount));
+                Console.WriteLine($"PriceProvider: missing price for {item}");
+                return new(title, 0);
             }
             catch (System.Exception)
             {
