@@ -300,15 +300,8 @@ public class ProfitChangeService
             }
             yield return removalValue;
         }
-        foreach (var item in sell.Enchantments ?? [])
-        {
-            if (IsUnknown(item) || buy.Enchantments?.Any(e =>
-                e.Level == item.Level && (e.Type == item.Type || IsUnknown(e))) == true)
-                continue;
-            var found = await GetCostForEnchant(item, buy, sell);
-            if (found != null)
-                yield return found;
-        }
+        foreach (var enchantCost in await GetEnchantCosts(buy, sell))
+            yield return enchantCost;
         if (buy.Reforge != sell.Reforge && !IsUnknown(buy.Reforge) && !IsUnknown(sell.Reforge))
         {
             var reforgeItem = mapper.GetReforgeCost(sell.Reforge, sell.Tier);
@@ -939,6 +932,52 @@ public class ProfitChangeService
             current = bazaarPrices;
         }
         return current;
+    }
+
+    /// <summary>
+    /// Costs of the enchantments the sell has and the buy did not.
+    /// An enchantment the core did not know when the purchase was stored is saved as unknown with its level.
+    /// Each such unknown stands for exactly one new enchantment of that level, the cheapest one, so the others are still charged.
+    /// </summary>
+    private async Task<List<PastFlip.ProfitChange>> GetEnchantCosts(Core.SaveAuction buy, Core.SaveAuction sell)
+    {
+        var buyEnchants = buy.Enchantments ?? [];
+        var added = (sell.Enchantments ?? [])
+            .Where(item => !IsUnknown(item) && !buyEnchants.Any(e => e.Type == item.Type && e.Level == item.Level))
+            .ToList();
+        var priced = new List<(Core.Enchantment enchant, PastFlip.ProfitChange cost)>();
+        foreach (var item in added)
+            priced.Add((item, await GetCostForEnchant(item, buy, sell)));
+        foreach (var level in UnmatchedUnknownLevels(buyEnchants, sell.Enchantments ?? []))
+            RemoveCheapestOfLevel(priced, level, buyEnchants);
+        return priced.Where(p => p.cost != null).Select(p => p.cost).ToList();
+    }
+
+    /// <summary>
+    /// Levels of unknown enchantments on the buy that no unknown enchantment of the sell already accounts for
+    /// </summary>
+    private static List<byte> UnmatchedUnknownLevels(List<Core.Enchantment> buyEnchants, List<Core.Enchantment> sellEnchants)
+    {
+        var levels = buyEnchants.Where(IsUnknown).Select(e => e.Level).ToList();
+        foreach (var sellUnknown in sellEnchants.Where(IsUnknown))
+            levels.Remove(sellUnknown.Level);
+        return levels;
+    }
+
+    /// <summary>
+    /// Takes the new enchantment an unknown on the buy can stand for out of the priced list.
+    /// Only types the buy did not have at all and no credits qualify, an unpriced candidate goes first as it adds no known cost.
+    /// </summary>
+    private static void RemoveCheapestOfLevel(List<(Core.Enchantment enchant, PastFlip.ProfitChange cost)> priced, byte level, List<Core.Enchantment> buyEnchants)
+    {
+        var candidates = priced
+            .Where(p => p.enchant.Level == level && !buyEnchants.Any(e => e.Type == p.enchant.Type))
+            .Where(p => p.cost == null || p.cost.Amount <= 0)
+            .ToList();
+        if (candidates.Count == 0)
+            return;
+        var cheapest = candidates.OrderByDescending(p => p.cost == null || p.cost.PriceUnavailable).ThenByDescending(p => p.cost?.Amount ?? 0).First();
+        priced.Remove(cheapest);
     }
 
     private async Task<PastFlip.ProfitChange> GetCostForEnchant(Core.Enchantment item, Core.SaveAuction buy, Core.SaveAuction sell)

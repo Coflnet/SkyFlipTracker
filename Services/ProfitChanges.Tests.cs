@@ -2062,6 +2062,115 @@ public class ProfitChangeTests
         Assert.That(changes[1].Amount, Is.EqualTo(-75_000_000));
     }
 
+    private const string ShadowFuryCommonEnchants = "cleave 5,critical 5,cubism 5,ender_slayer 5,execute 5,experience 3,fire_aspect 2,first_strike 5,giant_killer 5,lethality 5,scavenger 3,sharpness 6,smite 6,syphon 4,thunderlord 5,vampirism 5,venomous 5";
+
+    private static List<Core.Enchantment> ParseEnchants(string list)
+    {
+        return list.Split(',').Select(e => e.Split(' ')).Select(p => new Core.Enchantment()
+        {
+            Type = Enum.Parse<Enchant>(p[0]),
+            Level = byte.Parse(p[1])
+        }).ToList();
+    }
+
+    private static List<PastFlip.ProfitChange> EnchantChanges(List<PastFlip.ProfitChange> changes)
+    {
+        return changes.Where(c => c.Label.StartsWith("Enchant") || c.Label.StartsWith("Mined")).ToList();
+    }
+
+    /// <summary>
+    /// Flip d328116f -> 7e5ddf85: the purchase was stored before looting_new was known, so it reads unknown 5.
+    /// That unknown used to hide every new level 5 enchantment, also the 18m Soul Eater that replaced Combo.
+    /// </summary>
+    [Test]
+    public async Task UnknownEnchantOnPurchaseHidesOnlyOneNewEnchantOfItsLevel()
+    {
+        var buy = CreateAuction("STARRED_SHADOW_FURY", highestBidAmount: 95_000_000);
+        buy.Enchantments = ParseEnchants(ShadowFuryCommonEnchants + ",ultimate_combo 5,unknown 5");
+        var sell = CreateAuction("STARRED_SHADOW_FURY", highestBidAmount: 300_000_000);
+        sell.End = new DateTime(2026, 12, 12, 2, 16, 48, DateTimeKind.Utc);
+        sell.Enchantments = ParseEnchants(ShadowFuryCommonEnchants + ",looting_new 5,ultimate_soul_eater 5");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Enchant ultimate_soul_eater 5", -17_895_068));
+    }
+
+    [Test]
+    public async Task UnknownEnchantOnPurchaseStillHidesItsSingleMatch()
+    {
+        var buy = CreateAuction("ATOMSPLIT_KATANA");
+        buy.Enchantments = ParseEnchants("impaling 5,unknown 7");
+        var sell = CreateAuction("ATOMSPLIT_KATANA");
+        sell.Enchantments = ParseEnchants("impaling 5,looting_new 7");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_LOOTING_NEW_7", 30_091_621, sellPrice: 29_116_233) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().BeEmpty(JsonConvert.SerializeObject(changes));
+    }
+
+    /// <summary>
+    /// The unknown can't be sharpness, the purchase already had sharpness, so the cheaper sharpness upgrade stays charged
+    /// </summary>
+    [Test]
+    public async Task UnknownEnchantOnPurchaseIsNotATypeThePurchaseHad()
+    {
+        var buy = CreateAuction("HYPERION");
+        buy.Enchantments = ParseEnchants("sharpness 5,unknown 6");
+        var sell = CreateAuction("HYPERION");
+        sell.Enchantments = ParseEnchants("sharpness 6,looting_new 6");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_SHARPNESS_6", 1_100_000, sellPrice: 1_000_000),
+            new("ENCHANTMENT_LOOTING_NEW_6", 2_100_000, sellPrice: 2_000_000) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Enchant sharpness 6", -1_000_000));
+    }
+
+    [Test]
+    public async Task UnknownEnchantOnPurchaseDoesNotAbsorbACredit()
+    {
+        var buy = CreateAuction("PROMISING_SPADE");
+        buy.FlatenedNBT["blocksBroken"] = "25000";
+        buy.Enchantments = ParseEnchants("unknown 5");
+        var sell = CreateAuction("PROMISING_SPADE");
+        sell.FlatenedNBT["blocksBroken"] = "20000";
+        sell.Enchantments = ParseEnchants("efficiency 5,ultimate_soul_eater 5");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Mined 5000 blocks", 5000));
+    }
+
+    /// <summary>
+    /// An unknown the sale still carries is the same enchantment, it can't also stand for a new one
+    /// </summary>
+    [Test]
+    public async Task UnknownEnchantOnBothSidesDoesNotHideANewEnchant()
+    {
+        var buy = CreateAuction("STARRED_SHADOW_FURY");
+        buy.Enchantments = ParseEnchants("unknown 5");
+        var sell = CreateAuction("STARRED_SHADOW_FURY");
+        sell.Enchantments = ParseEnchants("unknown 5,ultimate_soul_eater 5");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Enchant ultimate_soul_eater 5", -17_895_068));
+    }
+
     [Test]
     public async Task EnchantUpgradeNonCobineDedication()
     {
