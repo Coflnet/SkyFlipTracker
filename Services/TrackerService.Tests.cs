@@ -52,6 +52,18 @@ public class TrackerServiceTests
         buy.Enchantments[0].Level.Should().Be(5);
     }
 
+    [TestCase("None")]
+    [TestCase("marshy")]
+    [TestCase("lively")]
+    [TestCase("slimy")]
+    public void DecemberAuctionValuesKeepTheirIdentity(string reforge)
+    {
+        var json = $$"""{"reforge":"{{reforge}}","enchantments":[{"type":"butcher","level":4}]}""";
+        var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(json);
+        buy.Reforge.ToString().Should().Be(reforge);
+        buy.Enchantments.Single().Type.ToString().Should().Be("butcher");
+    }
+
     /// <summary>
     /// Verifies that unavailable estimates fall back across every item in a multi-item trade.
     /// </summary>
