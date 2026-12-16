@@ -49,6 +49,30 @@ public class PurchaseReportBuilderTests
     }
 
     [Test]
+    public void ExcludesUncertainCostsFromProfitTotalsWhileKeepingEntries()
+    {
+        var uncertainNotFound = Entry(FunnelVerdict.NotFound, 100);
+        uncertainNotFound.Flags = [nameof(FlipFlags.DifferentBuyer), nameof(FlipFlags.UncertainCost)];
+        var uncertainNotReceived = Entry(FunnelVerdict.FoundNotSent, -200);
+        uncertainNotReceived.Flags = [nameof(FlipFlags.UncertainCost)];
+        var uncertainTrade = Purchase(nameof(FlipFlags.ViaTrade), nameof(FlipFlags.UncertainCost));
+        var measuredTrade = Purchase(nameof(FlipFlags.ViaTrade));
+
+        var report = PurchaseReportBuilder.Build([
+            Entry(FunnelVerdict.NotFound, 30), Entry(FunnelVerdict.FoundNotSent, 20), measuredTrade,
+            uncertainNotFound, uncertainNotReceived, uncertainTrade]);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(report.Entries, Has.Count.EqualTo(6));
+            Assert.That(report.TotalProfit, Is.EqualTo(60));
+            Assert.That(report.ProfitViaTrade, Is.EqualTo(10));
+            Assert.That(report.ProfitNotFound, Is.EqualTo(30));
+            Assert.That(report.ProfitFoundNotReceived, Is.EqualTo(20));
+        });
+    }
+
+    [Test]
     public void MedianOfEvenCountAveragesMiddle()
     {
         var report = PurchaseReportBuilder.Build([Entry(FunnelVerdict.BoughtByUser, 1, 2), Entry(FunnelVerdict.BoughtByUser, 1, 4)]);
