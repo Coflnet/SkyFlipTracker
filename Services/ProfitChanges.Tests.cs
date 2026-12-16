@@ -2062,6 +2062,115 @@ public class ProfitChangeTests
         Assert.That(changes[1].Amount, Is.EqualTo(-75_000_000));
     }
 
+    private const string ShadowFuryCommonEnchants = "cleave 5,critical 5,cubism 5,ender_slayer 5,execute 5,experience 3,fire_aspect 2,first_strike 5,giant_killer 5,lethality 5,scavenger 3,sharpness 6,smite 6,syphon 4,thunderlord 5,vampirism 5,venomous 5";
+
+    private static List<Core.Enchantment> ParseEnchants(string list)
+    {
+        return list.Split(',').Select(e => e.Split(' ')).Select(p => new Core.Enchantment()
+        {
+            Type = Enum.Parse<Enchant>(p[0]),
+            Level = byte.Parse(p[1])
+        }).ToList();
+    }
+
+    private static List<PastFlip.ProfitChange> EnchantChanges(List<PastFlip.ProfitChange> changes)
+    {
+        return changes.Where(c => c.Label.StartsWith("Enchant") || c.Label.StartsWith("Mined")).ToList();
+    }
+
+    /// <summary>
+    /// Flip d328116f -> 7e5ddf85: the purchase was stored before looting_new was known, so it reads unknown 5.
+    /// That unknown used to hide every new level 5 enchantment, also the 18m Soul Eater that replaced Combo.
+    /// </summary>
+    [Test]
+    public async Task UnknownEnchantOnPurchaseHidesOnlyOneNewEnchantOfItsLevel()
+    {
+        var buy = CreateAuction("STARRED_SHADOW_FURY", highestBidAmount: 95_000_000);
+        buy.Enchantments = ParseEnchants(ShadowFuryCommonEnchants + ",ultimate_combo 5,unknown 5");
+        var sell = CreateAuction("STARRED_SHADOW_FURY", highestBidAmount: 300_000_000);
+        sell.End = new DateTime(2026, 12, 12, 2, 16, 48, DateTimeKind.Utc);
+        sell.Enchantments = ParseEnchants(ShadowFuryCommonEnchants + ",looting_new 5,ultimate_soul_eater 5");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Enchant ultimate_soul_eater 5", -17_895_068));
+    }
+
+    [Test]
+    public async Task UnknownEnchantOnPurchaseStillHidesItsSingleMatch()
+    {
+        var buy = CreateAuction("ATOMSPLIT_KATANA");
+        buy.Enchantments = ParseEnchants("impaling 5,unknown 7");
+        var sell = CreateAuction("ATOMSPLIT_KATANA");
+        sell.Enchantments = ParseEnchants("impaling 5,looting_new 7");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_LOOTING_NEW_7", 30_091_621, sellPrice: 29_116_233) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().BeEmpty(JsonConvert.SerializeObject(changes));
+    }
+
+    /// <summary>
+    /// The unknown can't be sharpness, the purchase already had sharpness, so the cheaper sharpness upgrade stays charged
+    /// </summary>
+    [Test]
+    public async Task UnknownEnchantOnPurchaseIsNotATypeThePurchaseHad()
+    {
+        var buy = CreateAuction("HYPERION");
+        buy.Enchantments = ParseEnchants("sharpness 5,unknown 6");
+        var sell = CreateAuction("HYPERION");
+        sell.Enchantments = ParseEnchants("sharpness 6,looting_new 6");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_SHARPNESS_6", 1_100_000, sellPrice: 1_000_000),
+            new("ENCHANTMENT_LOOTING_NEW_6", 2_100_000, sellPrice: 2_000_000) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Enchant sharpness 6", -1_000_000));
+    }
+
+    [Test]
+    public async Task UnknownEnchantOnPurchaseDoesNotAbsorbACredit()
+    {
+        var buy = CreateAuction("PROMISING_SPADE");
+        buy.FlatenedNBT["blocksBroken"] = "25000";
+        buy.Enchantments = ParseEnchants("unknown 5");
+        var sell = CreateAuction("PROMISING_SPADE");
+        sell.FlatenedNBT["blocksBroken"] = "20000";
+        sell.Enchantments = ParseEnchants("efficiency 5,ultimate_soul_eater 5");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Mined 5000 blocks", 5000));
+    }
+
+    /// <summary>
+    /// An unknown the sale still carries is the same enchantment, it can't also stand for a new one
+    /// </summary>
+    [Test]
+    public async Task UnknownEnchantOnBothSidesDoesNotHideANewEnchant()
+    {
+        var buy = CreateAuction("STARRED_SHADOW_FURY");
+        buy.Enchantments = ParseEnchants("unknown 5");
+        var sell = CreateAuction("STARRED_SHADOW_FURY");
+        sell.Enchantments = ParseEnchants("unknown 5,ultimate_soul_eater 5");
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() {
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9) });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        EnchantChanges(changes).Should().ContainSingle(JsonConvert.SerializeObject(changes))
+            .Which.Should().BeEquivalentTo(new PastFlip.ProfitChange("Enchant ultimate_soul_eater 5", -17_895_068));
+    }
+
     [Test]
     public async Task EnchantUpgradeNonCobineDedication()
     {
@@ -2095,7 +2204,7 @@ public class ProfitChangeTests
     }
 
     [Test]
-    public async Task ImpossibleEnchantUpgrade()
+    public async Task SharpnessUpgradeChargesFullLevelSevenBook()
     {
         var buy = new Core.SaveAuction()
         {
@@ -2116,7 +2225,11 @@ public class ProfitChangeTests
                     new(){Type = Core.Enchantment.EnchantmentType.sharpness, Level = 7} },
             Tier = Core.Tier.LEGENDARY
         };
-        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() { new("ENCHANTMENT_SHARPNESS_7", 20_000_000, sellPrice: 20_000_000) });
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new()
+        {
+            new("ENCHANTMENT_SHARPNESS_6", 1_000_000, sellPrice: 1_000_000),
+            new("ENCHANTMENT_SHARPNESS_7", 20_000_000, sellPrice: 20_000_000)
+        });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-20_201_200));
@@ -2275,23 +2388,51 @@ public class ProfitChangeTests
             Assert.That(changes[1].Amount, Is.EqualTo(-1_000_000));
     }
 
-    [TestCase(0, -83501200, "Enchant efficiency 10")]
-    [TestCase(7, -51501200, "Enchant efficiency from 7 to 10")]
-    public async Task EfficiencyUpgradeSilex(byte startingLevel, int cost, string message)
+    [TestCase(0, 10, 5)]
+    [TestCase(5, 10, 5)]
+    [TestCase(7, 10, 3)]
+    [TestCase(0, 6, 1)]
+    public async Task EfficiencyUpgradeSilex(byte startingLevel, byte targetLevel, int count)
     {
         var buy = CreateAuction("DRILL", "drill", 1_000_000);
         var sell = CreateAuction("DRILL", "drill", 100_000_000);
-        sell.Enchantments = new(){
-                    new() { Type = Core.Enchantment.EnchantmentType.efficiency, Level = 10  }};
+        sell.Enchantments = [new(Enchant.efficiency, targetLevel)];
         if (startingLevel > 0)
-            buy.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.efficiency, Level = startingLevel } };
-        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default))
-            .ReturnsAsync(() => new() { new("SIL_EX", 17_000_000, sellPrice: 16_000_000) });
-        var changes = await service.GetChanges(buy, sell);
-        Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(cost));
-        Assert.That(changes[1].Label, Is.EqualTo(message));
+            buy.Enchantments = [new(Enchant.efficiency, startingLevel)];
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new()
+        {
+            new("SIL_EX", 17_000_000, sellPrice: 16_000_000),
+            new("ENCHANTMENT_EFFICIENCY_5", 100_000, sellPrice: 90_000)
+        });
+
+        var change = EnchantChanges(await service.GetChanges(buy, sell)).Single();
+        change.Amount.Should().Be(-16_000_000 * count);
+        change.Label.Should().Be($"Enchant efficiency from {Math.Max(5, (int)startingLevel)} to {targetLevel}");
     }
+
+    [TestCase(0, 2_100_000)]
+    [TestCase(5, 2_000_000)]
+    [TestCase(6, 1_600_000)]
+    [TestCase(5, 0, false)]
+    public async Task TurboUpgradeChargesOnlyRequiredSteps(byte start, int cost, bool hasGourd = true)
+    {
+        var buy = CreateAuction("HOE");
+        if (start > 0)
+            buy.Enchantments = [new(Enchant.turbo_wheat, start)];
+        var sell = CreateAuction("HOE");
+        sell.Enchantments = [new(Enchant.turbo_wheat, 7)];
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new()
+        {
+            new("ENCHANTMENT_TURBO_WHEAT_5", 100_000, sellPrice: 100_000),
+            new("TURBO_GOURD", 400_000, sellPrice: hasGourd ? 400_000 : 0),
+            new("ENCHANTED_TURBO_GOURD", 1_600_000, sellPrice: 1_600_000)
+        });
+
+        var change = EnchantChanges(await service.GetChanges(buy, sell)).Single();
+        change.PriceUnavailable.Should().Be(!hasGourd);
+        change.Amount.Should().Be(-cost);
+    }
+
     [Test]
     public async Task GoldenBountyScavengerUpgrade()
     {
@@ -2305,7 +2446,7 @@ public class ProfitChangeTests
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-29501200));
-        Assert.That(changes[1].Label, Is.EqualTo("Enchant scavenger 6"));
+        Assert.That(changes[1].Label, Is.EqualTo("Enchant scavenger from 5 to 6"));
     }
 
     [Test]
@@ -3194,32 +3335,23 @@ public class ProfitChangeTests
         ahTax.Amount.Should().BeNegative("AH tax is a cost");
     }
 
-    /// <summary>
-    /// Test that upgrading to Venomous 7 requires Venomous 6 + FATEFUL_STINGER
-    /// </summary>
-    [Test]
-    public async Task VenomousLevel7RequiresVenomous6AndFatefulStinger()
+    [TestCase(Enchant.venomous, "FATEFUL_STINGER")]
+    [TestCase(Enchant.critical, "POINTY_EYE")]
+    [TestCase(Enchant.ender_slayer, "ENDSTONE_IDOL")]
+    public async Task UpgradeUsesExistingLevelSixBook(Enchant type, string upgrade)
     {
-        // Arrange: A weapon with Venomous 6 being upgraded to Venomous 7
         var buy = CreateAuction("ASPECT_OF_THE_END", "weapon", 1_000_000);
-        buy.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.venomous, Level = 6 } };
-
+        buy.Enchantments = [new(type, 6)];
         var sell = CreateAuction("ASPECT_OF_THE_END", "weapon", 100_000_000);
-        sell.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.venomous, Level = 7 } };
+        sell.Enchantments = [new(type, 7)];
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new()
+        {
+            new(upgrade, 27_000_000, sellPrice: 26_000_000),
+            new($"ENCHANTMENT_{type.ToString().ToUpperInvariant()}_6", 20_000_000, sellPrice: 19_000_000)
+        });
 
-        // Setup price for FATEFUL_STINGER
-        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default))
-            .ReturnsAsync(() => new() { new("FATEFUL_STINGER", 27_000_000, sellPrice: 26_000_000),
-            new("ENCHANTMENT_VENOMOUS_6", 20_000_000, sellPrice: 19_000_000) });
-
-        // Act
-        var changes = await service.GetChanges(buy, sell);
-
-        // Assert
-        changes.Should().NotBeNull();
-        var venomousChange = changes.FirstOrDefault(c => c.Label.Contains("venomous", StringComparison.OrdinalIgnoreCase));
-        venomousChange.Should().NotBeNull("should have a change for Venomous 7 enchantment");
-        venomousChange.Label.Should().Contain("Enchant venomous 7", "Venomous 7 cost");
+        var change = EnchantChanges(await service.GetChanges(buy, sell)).Single();
+        change.Amount.Should().Be(-26_000_000);
     }
 
     /// <summary>
