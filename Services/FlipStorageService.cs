@@ -131,6 +131,25 @@ public class FlipStorageService
         return await outspedTable.ExecuteAsync();
     }
 
+    /// <summary>
+    /// Outsped flips of one item, reads a single partition instead of scanning the whole table
+    /// </summary>
+    public virtual async Task<IEnumerable<OutspedFlip>> GetOutspedFlips(string itemTag)
+    {
+        return await OutspedOfTag(outspedTable, itemTag).ExecuteAsync();
+    }
+
+    internal static CqlQuery<OutspedFlip> OutspedOfTag(Table<OutspedFlip> table, string itemTag)
+        => table.Where(o => o.ItemTag == itemTag);
+
+    internal static Map<OutspedFlip> OutspedMap() => new Map<OutspedFlip>()
+            .PartitionKey(c => c.ItemTag)
+            .ClusteringKey(c => c.Key)
+            .Column(c => c.TriggeredBy)
+            .Column(c => c.ItemTag, cm => cm.WithName("item_tag"))
+            .Column(c => c.TriggeredBy, cm => cm.WithName("triggered_by"))
+            .Column(c => c.Time);
+
     public async Task<IEnumerable<FinderContext>> GetFinderContexts(Guid auctionId)
     {
         return await finderContexts.Where(f => f.AuctionId == auctionId).ExecuteAsync();
@@ -258,13 +277,7 @@ public class FlipStorageService
         session.Execute("CREATE TABLE IF NOT EXISTS finder_context (auction_id uuid, finder int, auction_context map<text, text>, context map<text, text>, found_time timestamp, PRIMARY KEY (auction_id, finder))"
          + " WITH default_time_to_live = 1209600 AND compaction = { 'class' : 'TimeWindowCompactionStrategy', 'compaction_window_size' : 1, 'compaction_window_unit' : 'DAYS' }");
 
-        outspedTable = new Table<OutspedFlip>(session, new MappingConfiguration().Define(new Map<OutspedFlip>()
-            .PartitionKey(c => c.ItemTag)
-            .ClusteringKey(c => c.Key)
-            .Column(c => c.TriggeredBy)
-            .Column(c => c.ItemTag, cm => cm.WithName("item_tag"))
-            .Column(c => c.TriggeredBy, cm => cm.WithName("triggered_by"))
-            .Column(c => c.Time)), "outsped_flips");
+        outspedTable = new Table<OutspedFlip>(session, new MappingConfiguration().Define(OutspedMap()), "outsped_flips");
         // set ttl to 30 days and time window compaction
         session.Execute("CREATE TABLE IF NOT EXISTS outsped_flips (item_tag text, key text, triggered_by uuid, time timestamp, PRIMARY KEY (item_tag, key))"
          + " WITH default_time_to_live = 2592000 AND compaction = { 'class' : 'TimeWindowCompactionStrategy', 'compaction_window_size' : 1, 'compaction_window_unit' : 'DAYS' }");
