@@ -14,6 +14,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services;
 /// </summary>
 public sealed class ProfitMetricExporter(ProfitMetricProjection projection, IConfiguration configuration, ILogger<ProfitMetricExporter> logger) : BackgroundService
 {
+    /// <summary>A read stuck in the projection is abandoned after this on shutdown.</summary>
+    public static readonly TimeSpan RefreshShutdownWait = TimeSpan.FromSeconds(3);
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!projection.Enabled) return;
@@ -70,9 +73,11 @@ public sealed class ProfitMetricExporter(ProfitMetricProjection projection, ICon
 
     private static async Task StopRefresh(CancellationTokenSource refreshStop, Task refresh)
     {
+        // The loop logs its own faults; anything that still faulted it before shutdown is surfaced, not swallowed.
+        if (refresh.IsFaulted) await refresh;
         refreshStop.Cancel();
-        // Failures while running are logged by the loop; whatever a cancelled read throws on shutdown is moot.
-        try { await refresh; }
-        catch (Exception) when (refreshStop.IsCancellationRequested) { }
+        // After cancellation a stuck or cancelled read is abandoned.
+        try { await refresh.WaitAsync(RefreshShutdownWait); }
+        catch (Exception) { }
     }
 }
