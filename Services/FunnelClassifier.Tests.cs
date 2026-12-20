@@ -125,6 +125,27 @@ public class FunnelClassifierTests
         finding.TimeSource.Should().Be("flip");
     }
 
+    [TestCase(LowPricedAuction.FinderType.SNIPER, 3)]
+    [TestCase(LowPricedAuction.FinderType.Rust, 0)]
+    public void RepeatedFinderWithoutContextUsesEarliestStoredFlip(LowPricedAuction.FinderType finder, int storeDelay)
+    {
+        var first = Sold.AddSeconds(-5);
+        var input = new FunnelInput
+        {
+            AuctionSold = true,
+            Flips =
+            [
+                new Flip { FinderType = finder, Timestamp = Sold.AddSeconds(5), TargetPrice = 20 },
+                new Flip { FinderType = finder, Timestamp = first, TargetPrice = 10 }
+            ]
+        };
+
+        var result = FunnelClassifier.Classify(input, [SoldEvent()], BuyerSet);
+
+        result.FirstFound.Should().Be(first.AddSeconds(-storeDelay));
+        result.Findings.Single().TargetPrice.Should().Be(10);
+    }
+
     [Test]
     public void ExternalWithContextKeepsContextTime()
     {

@@ -346,7 +346,7 @@ public static class FunnelClassifier
                 UseFlipTime(finding, flip);
             result.Add(finding);
         }
-        foreach (var flip in input.Flips ?? Array.Empty<Flip>())
+        foreach (var flip in (input.Flips ?? Array.Empty<Flip>()).OrderBy(f => f.Timestamp))
         {
             if (result.Any(r => r.Finder == flip.FinderType))
                 continue;
