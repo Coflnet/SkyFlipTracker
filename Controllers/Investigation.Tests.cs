@@ -121,4 +121,52 @@ public class InvestigationTests
         queries["aggregates"].ToQueryString().Should().Contain("GROUP BY");
         queries["receiverCounts"].ToQueryString().Should().Contain("DISTINCT").And.Contain("GROUP BY");
     }
+
+    /// <summary>
+    /// Every investigate call warned "outsped flips failed: ReadTimeoutException": the lookup scanned the whole outsped table
+    /// </summary>
+    [Test]
+    public async Task OutspedLookupReadsOnlyThePartitionOfTheItem()
+    {
+        var auction = Guid.NewGuid();
+        var storage = new Mock<FlipStorageService>(null, null, null);
+        storage.Setup(s => s.GetOutspedFlips("REAPER_SCYTHE")).ReturnsAsync(new List<OutspedFlip>
+        {
+            new() { ItemTag = "REAPER_SCYTHE", Key = "a", TriggeredBy = auction },
+            new() { ItemTag = "REAPER_SCYTHE", Key = "b", TriggeredBy = Guid.NewGuid() }
+        });
+        var service = new FlipInvestigationService(null, storage.Object, null, null, Mock.Of<Microsoft.Extensions.Logging.ILogger<FlipInvestigationService>>());
+        var funnel = new Models.Investigation.FlipFunnel { Tag = "REAPER_SCYTHE" };
+
+        await service.AddOutsped(funnel, auction);
+
+        funnel.Outsped.Should().ContainSingle().Which.Key.Should().Be("a");
+        funnel.Warnings.Should().BeEmpty();
+        storage.Verify(s => s.GetOutspedFlips("REAPER_SCYTHE"), Times.Once);
+    }
+
+    [Test]
+    public async Task OutspedLookupWithoutTagWarnsInsteadOfScanning()
+    {
+        var storage = new Mock<FlipStorageService>(MockBehavior.Strict, null, null, null);
+        var service = new FlipInvestigationService(null, storage.Object, null, null, Mock.Of<Microsoft.Extensions.Logging.ILogger<FlipInvestigationService>>());
+        var funnel = new Models.Investigation.FlipFunnel();
+
+        await service.AddOutsped(funnel, Guid.NewGuid());
+
+        funnel.Warnings.Should().ContainSingle().Which.Should().Contain("item tag unknown");
+    }
+
+    [Test]
+    public void OutspedQueryRestrictsToTheItemPartition()
+    {
+        // the table needs a cluster for its statement factory, nothing connects until a query executes
+        using var cluster = global::Cassandra.Cluster.Builder().AddContactPoint("127.0.0.1").Build();
+        var session = new Mock<global::Cassandra.ISession>();
+        session.SetupGet(s => s.Cluster).Returns(cluster);
+        var table = new global::Cassandra.Data.Linq.Table<OutspedFlip>(session.Object,
+            new global::Cassandra.Mapping.MappingConfiguration().Define(FlipStorageService.OutspedMap()), "outsped_flips");
+        var cql = FlipStorageService.OutspedOfTag(table, "REAPER_SCYTHE").ToString();
+        cql.Should().Contain("WHERE item_tag = ?").And.NotContain("ALLOW FILTERING");
+    }
 }
