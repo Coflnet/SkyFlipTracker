@@ -10,6 +10,7 @@ using Newtonsoft.Json;
 using Coflnet.Sky.Core.Services;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
+using Enchant = Coflnet.Sky.Core.Enchantment.EnchantmentType;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
@@ -1560,25 +1561,42 @@ public class ProfitChangeTests
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(cost));
         Assert.That(changes[1].Label, Is.EqualTo(message));
     }
-    [TestCase(12, 12_500_000, -12_500_000)]
-    [TestCase(7, 12_500_000, -80_000_000)]
-    [TestCase(12, 0, -80_000_000)]
-    public async Task CriticalUpgradeUsesPointyEyeWhenAvailable(int saleDay, int pointyEyeSellPrice, int expectedCost)
+
+    [TestCase(Enchant.critical, 0, 12, 12_500_000, 700_000, -13_200_000)]
+    [TestCase(Enchant.critical, 5, 12, 12_500_000, 700_000, -13_200_000)]
+    [TestCase(Enchant.critical, 6, 12, 12_500_000, 0, -12_500_000)]
+    [TestCase(Enchant.critical, 6, 7, 12_500_000, 700_000, -80_000_000)]
+    [TestCase(Enchant.critical, 0, 12, 0, 700_000, -80_000_000)]
+    [TestCase(Enchant.critical, 0, 12, 12_500_000, 0, -80_000_000)]
+    [TestCase(Enchant.venomous, 0, 12, 26_000_000, 19_000_000, -45_000_000)]
+    [TestCase(Enchant.venomous, 5, 12, 26_000_000, 19_000_000, -45_000_000)]
+    [TestCase(Enchant.venomous, 6, 12, 26_000_000, 0, -26_000_000)]
+    [TestCase(Enchant.venomous, 0, 12, 0, 19_000_000, -80_000_000)]
+    [TestCase(Enchant.venomous, 0, 12, 26_000_000, 0, -80_000_000)]
+    public async Task LevelSevenUpgradeCostsTheMaterialAndAnyMissingLevelSixBook(
+        Enchant type, byte startLevel, int saleDay, int materialQuote, int bookQuote, int expectedCost)
     {
         var buy = CreateAuction("HYPERION");
-        buy.Enchantments.Add(new() { Type = Core.Enchantment.EnchantmentType.critical, Level = 6 });
+        if (startLevel > 0)
+            buy.Enchantments.Add(new() { Type = type, Level = startLevel });
         var sell = CreateAuction("HYPERION", highestBidAmount: 100_000_000);
         sell.End = new DateTime(2026, 12, saleDay, 0, 0, 0, DateTimeKind.Utc);
-        sell.Enchantments.Add(new() { Type = Core.Enchantment.EnchantmentType.critical, Level = 7 });
-        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new()
+        sell.Enchantments.Add(new() { Type = type, Level = 7 });
+        var (material, bookPrefix) = type == Enchant.critical ? ("POINTY_EYE", "ENCHANTMENT_CRITICAL") : ("FATEFUL_STINGER", "ENCHANTMENT_VENOMOUS");
+        var quotes = new List<Bazaar.Client.Model.ItemPrice>
         {
-            new("POINTY_EYE", 15_000_000, sellPrice: pointyEyeSellPrice),
-            new("ENCHANTMENT_CRITICAL_7", 90_000_000, sellPrice: 80_000_000)
-        });
+            new($"{bookPrefix}_5", 200_000, sellPrice: 100_000),
+            new($"{bookPrefix}_7", 90_000_000, sellPrice: 80_000_000)
+        };
+        if (materialQuote > 0)
+            quotes.Add(new(material, materialQuote + 1_000_000, sellPrice: materialQuote));
+        if (bookQuote > 0)
+            quotes.Add(new($"{bookPrefix}_6", bookQuote + 1_000_000, sellPrice: bookQuote));
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(quotes);
 
         var changes = await service.GetChanges(buy, sell);
 
-        Assert.That(changes.Single(c => c.Label.StartsWith("Enchant critical")).Amount, Is.EqualTo(expectedCost));
+        Assert.That(changes.Single(c => c.Label.StartsWith($"Enchant {type}")).Amount, Is.EqualTo(expectedCost));
     }
 
     [Test]
@@ -2470,32 +2488,6 @@ public class ProfitChangeTests
 
         var ahTax = result.First(c => c.Label == "ah tax");
         ahTax.Amount.Should().BeNegative("AH tax is a cost");
-    }
-
-    [Test]
-    public async Task VenomousUpgradeDoesNotChargeForTheExistingLevelSixBook()
-    {
-        // Arrange: A weapon with Venomous 6 being upgraded to Venomous 7
-        var buy = CreateAuction("ASPECT_OF_THE_END", "weapon", 1_000_000);
-        buy.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.venomous, Level = 6 } };
-
-        var sell = CreateAuction("ASPECT_OF_THE_END", "weapon", 100_000_000);
-        sell.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.venomous, Level = 7 } };
-
-        // Setup price for FATEFUL_STINGER
-        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default))
-            .ReturnsAsync(() => new() { new("FATEFUL_STINGER", 27_000_000, sellPrice: 26_000_000),
-            new("ENCHANTMENT_VENOMOUS_6", 20_000_000, sellPrice: 19_000_000) });
-
-        // Act
-        var changes = await service.GetChanges(buy, sell);
-
-        // Assert
-        changes.Should().NotBeNull();
-        var venomousChange = changes.FirstOrDefault(c => c.Label.Contains("venomous", StringComparison.OrdinalIgnoreCase));
-        venomousChange.Should().NotBeNull("should have a change for Venomous 7 enchantment");
-        venomousChange.Amount.Should().Be(-26_000_000);
-        venomousChange.Label.Should().Be("Enchant venomous from 6 to 7");
     }
 
     /// <summary>
