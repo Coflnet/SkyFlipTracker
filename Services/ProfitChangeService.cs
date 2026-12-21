@@ -117,7 +117,8 @@ public class ProfitChangeService
             return new PastFlip.ProfitChange()
             {
                 Label = label,
-                Amount = g.Sum(l => l.Amount)
+                Amount = g.Sum(l => l.Amount),
+                PriceUnavailable = g.Any(l => l.PriceUnavailable)
             };
         }).ToList();
     }
@@ -193,7 +194,8 @@ public class ProfitChangeService
                     if (wasRecombobulated)
                         targetTier--;
                     var toibCount = (int.Parse(currentCharge) - buy.GetNbtValue("thunder_charge")) / 50_000;
-                    yield return await priceProvider.CostOf("THUNDER_IN_A_BOTTLE", $"{toibCount}x Thunder in a bottle", toibCount);
+                    if (toibCount > 0)
+                        yield return await priceProvider.CostOf("THUNDER_IN_A_BOTTLE", $"{toibCount}x Thunder in a bottle", toibCount);
                     targetTier = buy.Tier; // handled conversion, don't log
                 }
                 if ((int)buy.Tier != (int)targetTier)
@@ -473,28 +475,27 @@ public class ProfitChangeService
                 yield return new PastFlip.ProfitChange("Coins", -(long)item.Cost);
                 continue;
             }
+            if (count <= 0)
+                continue;
             if (item.ItemId == "SKYBLOCK_CHOCOLATE")
             {
                 var chocolateStickCost = await priceProvider.CostOf("NIBBLE_CHOCOLATE_STICK", "Chocolate stick");
-                yield return new PastFlip.ProfitChange($"{count} Chocolate", chocolateStickCost.Amount * count / 250_000_000);
+                yield return chocolateStickCost.PriceUnavailable ? chocolateStickCost
+                    : new PastFlip.ProfitChange($"{count} Chocolate", chocolateStickCost.Amount * count / 250_000_000);
                 continue;
             }
-            PastFlip.ProfitChange change = null;
+            var title = $"crafting material {item.ItemId}" + (count > 1 ? $" x{count}" : "");
+            PastFlip.ProfitChange change;
             try
             {
-                if (count > 0)
-                    change = await priceProvider.CostOf(item.ItemId, $"crafting material {item.ItemId}" + (count > 1 ? $" x{count}" : ""), count);
+                change = await priceProvider.CostOf(item.ItemId, title, count);
             }
-            catch (System.Exception e) when (IsItemNotFound(e))
+            catch (Exception e)
             {
-                // an item the api does not know has no price, so it adds no cost
-                logger.LogDebug("no craft cost for unknown item {item}", item.ItemId);
+                logger.LogError(e, "Could not find craft cost for {Item}", item.ItemId);
+                change = PastFlip.ProfitChange.Unavailable(title, item.ItemId);
             }
-            catch (System.Exception e)
-            {
-                logger.LogError(e, $"could not find craft cost for {item.ItemId}");
-            }
-            if (change != null && change.Amount != 0)
+            if (change.Amount != 0 || change.PriceUnavailable)
                 yield return change;
         }
         var itemMetadata = await GetItemMetadata(sell.Tag);

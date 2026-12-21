@@ -190,8 +190,8 @@ public class RepresentationConverter
     /// </summary>
     private static void CompletePetAttributes(SaveAuction pet)
     {
-        if (pet.Tier == Tier.UNKNOWN && Enum.TryParse<Tier>(pet.FlatenedNBT.GetValueOrDefault("tier"), out var tier))
-            pet.Tier = tier;
+        if (pet.Tier == Tier.UNKNOWN)
+            pet.Tier = ParseTier(pet.FlatenedNBT.GetValueOrDefault("tier"));
         if (!pet.FlatenedNBT.ContainsKey("exp") && GetPetLevel(pet) >= MaxPetLevel(pet))
             pet.FlatenedNBT["exp"] = MaxPetExp(pet).ToString();
     }
@@ -247,6 +247,9 @@ public class RepresentationConverter
         return JsonConvert.DeserializeObject<ApiSaveAuction>(JsonConvert.SerializeObject(auction));
     }
 
+    private static Tier ParseTier(string value) =>
+        Enum.TryParse(value, ignoreCase: true, out Tier tier) && Enum.IsDefined(tier) ? tier : Tier.UNKNOWN;
+
     private static void AssignProperties(PlayerState.Client.Model.Item i, SaveAuction auction)
     {
         auction.Enchantments = i.Enchantments?.Select(e => new Enchantment()
@@ -254,10 +257,12 @@ public class RepresentationConverter
             Type = Enum.TryParse<Enchantment.EnchantmentType>(e.Key, out var type) ? type : Enchantment.EnchantmentType.unknown,
             Level = (byte)e.Value
         }).ToList() ?? new();
-        auction.Tier = Enum.TryParse<Tier>(i.ExtraAttributes.FirstOrDefault(a => a.Key == "tier").Value?.ToString() ?? "", out var tier) ? tier : Tier.UNKNOWN;
-        auction.Reforge = Enum.TryParse<ItemReferences.Reforge>(i.ExtraAttributes.FirstOrDefault(a => a.Key == "modifier").Value?.ToString() ?? "", out var reforge) ? reforge : ItemReferences.Reforge.Unknown;
-        i.ExtraAttributes.Remove("modifier");
-        auction.SetFlattenedNbt(NBT.FlattenNbtData(NBT.FromDeserializedJson(i.ExtraAttributes)));
+        var attributes = NBT.FromDeserializedJson(i.ExtraAttributes);
+        auction.Tier = ParseTier(attributes.GetValueOrDefault("tier")?.ToString());
+        attributes.Remove("modifier", out var modifier);
+        auction.Reforge = Enum.TryParse(modifier?.ToString(), ignoreCase: true, out ItemReferences.Reforge reforge)
+            && Enum.IsDefined(reforge) ? reforge : ItemReferences.Reforge.Unknown;
+        auction.SetFlattenedNbt(NBT.FlattenNbtData(attributes));
         // Auction NBT uses hpc for the potato book count.
         if (auction.FlatenedNBT.TryGetValue("hot_potato_count", out var hpc))
             auction.FlatenedNBT["hpc"] = hpc;
