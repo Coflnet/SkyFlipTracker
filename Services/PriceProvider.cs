@@ -4,6 +4,7 @@ using Coflnet.Sky.Crafts.Client.Api;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Api.Client.Api;
 using Coflnet.Sky.Api.Client.Model;
+using Microsoft.Extensions.Logging;
 
 namespace Coflnet.Sky.SkyAuctionTracker.Services;
 
@@ -15,8 +16,10 @@ public class PriceProvider : IPriceProvider
     private readonly Dictionary<string, double> priceCache;
     private readonly IAuctionsApi auctionsApi;
     private readonly Core.SaveAuction auction;
+    private readonly ILogger logger;
 
-    public PriceProvider(IPlayerApi playerApi, IPricesApi pricesApi, Core.SaveAuction auction, IAuctionsApi auctionsApi, ICraftsApi craftsApi, Dictionary<string, double> prices)
+    public PriceProvider(IPlayerApi playerApi, IPricesApi pricesApi, Core.SaveAuction auction, IAuctionsApi auctionsApi,
+        ICraftsApi craftsApi, Dictionary<string, double> prices, ILogger logger)
     {
         this.playerApi = playerApi;
         this.pricesApi = pricesApi;
@@ -24,11 +27,14 @@ public class PriceProvider : IPriceProvider
         this.auctionsApi = auctionsApi;
         this.craftsApi = craftsApi;
         this.priceCache = prices;
+        this.logger = logger;
     }
 
 
     public async Task<PastFlip.ProfitChange> CostOf(string item, string title, long amount = 1, Dictionary<string, string> filters = null)
     {
+        if (amount == 0)
+            return new(title, 0);
         if (item == "MOVE_JERRY")
             return new PastFlip.ProfitChange()
             {
@@ -41,7 +47,7 @@ public class PriceProvider : IPriceProvider
                 Label = title,
                 Amount = -amount
             };
-        if (priceCache.TryGetValue(item, out var price))
+        if (priceCache.TryGetValue(item, out var price) && price > 0)
         {
             return new PastFlip.ProfitChange()
             {
@@ -74,56 +80,60 @@ public class PriceProvider : IPriceProvider
         }
         filters?.Remove("EndAfter");
         filters?.Remove("tag");
-        var itemPrice = await pricesApi.ApiItemPriceItemTagGetAsync(item, filters);
-        long median = 0;
-        if (itemPrice == null && filters != null)
+        var median = await GetMarketPrice(item, filters);
+        if (median == null || median == 500_000_000)
         {
-            // try without filters (tests mock default calls with null filters)
-            itemPrice = await pricesApi.ApiItemPriceItemTagGetAsync(item, null);
+            var craftCost = await GetCraftCost(craftsApi, item, logger);
+            if (craftCost != null)
+                return new(title, -(long)(craftCost.Value * amount));
         }
-        if (itemPrice == null)
-        {
-            // try to fall back to craft cost if available
-            try
-            {
-                var allCrafts = await BulkFetchGate.Shared.Run(() => craftsApi.GetAllAsync());
-                var craft = allCrafts.FirstOrDefault(c => c.ItemId == item);
-                if (craft?.CraftCost > 0)
-                    return new(title, -(long)(craft.CraftCost * amount));
-                Console.WriteLine($"PriceProvider: missing price for {item}");
-                return new(title, 0);
-            }
-            catch (System.Exception)
-            {
-                Console.WriteLine($"PriceProvider: missing price for {item}");
-                return new PastFlip.ProfitChange()
-                {
-                    Label = title,
-                    Amount = 0
-                };
-            }
-        }
-        else
-        {
-            median = itemPrice.Median;
-        }
-        if (itemPrice.Max == 0 && item.StartsWith("ENCHANTMENT"))
-        {
-            // get lvl 1 and scale up, sample ENCHANTMENT_ULTIMATE_CHIMERA_4
-            var lvl1Price = await pricesApi.ApiItemPriceItemTagGetAsync(item.Substring(0, item.LastIndexOf('_') + 1) + "1");
-            median = lvl1Price.Median * int.Parse(item.Substring(item.LastIndexOf('_') + 1));
-        }
-        else if (itemPrice.Median == 500_000_000)
-        {
-            var allCrafts = await BulkFetchGate.Shared.Run(() => craftsApi.GetAllAsync());
-            median = (long)(allCrafts.Where(c => c.ItemId == item).FirstOrDefault()?.CraftCost ?? 500_000_000);
-        }
+        if (median != null)
+            return new(title, -median.Value * amount);
 
-        return new PastFlip.ProfitChange()
+        logger.LogWarning("Price unavailable for {Item} for {Title}", item, title);
+        return PastFlip.ProfitChange.Unavailable(title, item);
+    }
+
+    private async Task<long?> GetMarketPrice(string item, Dictionary<string, string> filters)
+    {
+        var price = await GetPrice(pricesApi, item, filters);
+        if (price == null && filters != null)
+            price = await GetPrice(pricesApi, item);
+        if (price != null || !item.StartsWith("ENCHANTMENT_"))
+            return price?.Median;
+
+        var levelIndex = item.LastIndexOf('_') + 1;
+        if (!int.TryParse(item.AsSpan(levelIndex), out var level) || level <= 1)
+            return null;
+        var levelOne = await GetPrice(pricesApi, item[..levelIndex] + "1");
+        return levelOne?.Median * level;
+    }
+
+    internal static async Task<PriceSumary> GetPrice(IPricesApi api, string item, Dictionary<string, string> filters = null)
+    {
+        try
         {
-            Label = title,
-            Amount = -(long)median * amount
-        };
+            var price = await api.ApiItemPriceItemTagGetAsync(item, filters);
+            return price?.Median > 0 ? price : null;
+        }
+        catch (Exception e) when (ProfitChangeService.IsItemNotFound(e))
+        {
+            return null;
+        }
+    }
+
+    internal static async Task<double?> GetCraftCost(ICraftsApi craftsApi, string item, ILogger logger)
+    {
+        try
+        {
+            var crafts = await BulkFetchGate.Shared.Run(() => craftsApi.GetAllAsync());
+            return crafts?.FirstOrDefault(c => c.ItemId == item && c.CraftCost > 0)?.CraftCost;
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "Could not load craft cost for {Item}", item);
+            return null;
+        }
     }
 
     private async Task<List<BidResult>> GetPlayerBids(string item, Dictionary<string, string> filters)

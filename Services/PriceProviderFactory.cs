@@ -46,7 +46,7 @@ public class PriceProviderFactory : IPriceProviderFactory
     public IPriceProvider Create(Core.SaveAuction auction)
     {
         DoRefresh();
-        return new PriceProvider(playerApi, pricesApi, auction, auctionsApi, craftsApi, prices);
+        return new PriceProvider(playerApi, pricesApi, auction, auctionsApi, craftsApi, prices, logger);
     }
 
     private void DoRefresh()
