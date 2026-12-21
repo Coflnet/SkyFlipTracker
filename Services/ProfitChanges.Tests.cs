@@ -1537,8 +1537,9 @@ public class ProfitChangeTests
             Assert.That(changes[1].Amount, Is.EqualTo(-1_000_000));
     }
 
-    [TestCase(0, -83501200, "Enchant efficiency 10")]
-    [TestCase(7, -51501200, "Enchant efficiency from 7 to 10")]
+    [TestCase(0, -83_501_200, "Enchant efficiency 10")]
+    [TestCase(5, -83_501_200, "Enchant efficiency from 5 to 10")]
+    [TestCase(7, -51_501_200, "Enchant efficiency from 7 to 10")]
     public async Task EfficiencyUpgradeSilex(byte startingLevel, int cost, string message)
     {
         var buy = CreateAuction("DRILL", "drill", 1_000_000);
@@ -1548,12 +1549,38 @@ public class ProfitChangeTests
         if (startingLevel > 0)
             buy.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.efficiency, Level = startingLevel } };
         bazaarApi.Setup(p => p.GetAllPricesAsync(0, default))
-            .ReturnsAsync(() => new() { new("SIL_EX", 17_000_000, sellPrice: 16_000_000) });
+            .ReturnsAsync(() => new()
+            {
+                new("SIL_EX", 17_000_000, sellPrice: 16_000_000),
+                new("ENCHANTMENT_EFFICIENCY_5", 1_000_000, sellPrice: 1_000_000),
+                new("ENCHANTMENT_EFFICIENCY_10", 100_000_000, sellPrice: 99_000_000)
+            });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(cost));
         Assert.That(changes[1].Label, Is.EqualTo(message));
     }
+    [TestCase(12, 12_500_000, -12_500_000)]
+    [TestCase(7, 12_500_000, -80_000_000)]
+    [TestCase(12, 0, -80_000_000)]
+    public async Task CriticalUpgradeUsesPointyEyeWhenAvailable(int saleDay, int pointyEyeSellPrice, int expectedCost)
+    {
+        var buy = CreateAuction("HYPERION");
+        buy.Enchantments.Add(new() { Type = Core.Enchantment.EnchantmentType.critical, Level = 6 });
+        var sell = CreateAuction("HYPERION", highestBidAmount: 100_000_000);
+        sell.End = new DateTime(2026, 12, saleDay, 0, 0, 0, DateTimeKind.Utc);
+        sell.Enchantments.Add(new() { Type = Core.Enchantment.EnchantmentType.critical, Level = 7 });
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new()
+        {
+            new("POINTY_EYE", 15_000_000, sellPrice: pointyEyeSellPrice),
+            new("ENCHANTMENT_CRITICAL_7", 90_000_000, sellPrice: 80_000_000)
+        });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label.StartsWith("Enchant critical")).Amount, Is.EqualTo(expectedCost));
+    }
+
     [Test]
     public async Task GoldenBountyScavengerUpgrade()
     {
@@ -2445,11 +2472,8 @@ public class ProfitChangeTests
         ahTax.Amount.Should().BeNegative("AH tax is a cost");
     }
 
-    /// <summary>
-    /// Test that upgrading to Venomous 7 requires Venomous 6 + FATEFUL_STINGER
-    /// </summary>
     [Test]
-    public async Task VenomousLevel7RequiresVenomous6AndFatefulStinger()
+    public async Task VenomousUpgradeDoesNotChargeForTheExistingLevelSixBook()
     {
         // Arrange: A weapon with Venomous 6 being upgraded to Venomous 7
         var buy = CreateAuction("ASPECT_OF_THE_END", "weapon", 1_000_000);
@@ -2470,7 +2494,8 @@ public class ProfitChangeTests
         changes.Should().NotBeNull();
         var venomousChange = changes.FirstOrDefault(c => c.Label.Contains("venomous", StringComparison.OrdinalIgnoreCase));
         venomousChange.Should().NotBeNull("should have a change for Venomous 7 enchantment");
-        venomousChange.Label.Should().Contain("Enchant venomous 7", "Venomous 7 cost");
+        venomousChange.Amount.Should().Be(-26_000_000);
+        venomousChange.Label.Should().Be("Enchant venomous from 6 to 7");
     }
 
     /// <summary>

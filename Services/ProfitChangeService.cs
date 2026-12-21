@@ -940,9 +940,25 @@ public class ProfitChangeService
                 for (var level = 1; level <= item.Level; level++)
                     itemValues[$"{prefix}_{level}"] = npcPrice * Math.Pow(2, level - 1);
             }
+            var enchantAtBuy = buy.Enchantments.FirstOrDefault(e => e.Type == item.Type);
+            var startLevel = enchantAtBuy?.Level ?? 0;
+            var (upgradeItem, upgradeCount) = (item.Type, item.Level, startLevel) switch
+            {
+                (Core.Enchantment.EnchantmentType.efficiency, >= 6 and <= 10, _) when startLevel < item.Level
+                    => ("SIL_EX", item.Level - Math.Max(startLevel, Constants.MaxEnchantmentTableLevel[item.Type])),
+                // Pointy Eye was introduced in SkyBlock 0.28. Preserve book pricing for earlier sales.
+                (Core.Enchantment.EnchantmentType.critical, 7, 6) when sell.End >= new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc)
+                    => ("POINTY_EYE", 1),
+                (Core.Enchantment.EnchantmentType.venomous, 7, 6) => ("FATEFUL_STINGER", 1),
+                _ => (null, 0)
+            };
+            if (upgradeItem != null && itemValues.TryGetValue(upgradeItem, out var upgradePrice) && upgradePrice is > 0 and < 500_000_000)
+            {
+                var label = enchantAtBuy == null ? $"Enchant {item.Type} {item.Level}" : $"Enchant {item.Type} from {startLevel} to {item.Level}";
+                return new(label, -upgradePrice * upgradeCount);
+            }
             var sellValue = GetCostForEnchant(item, sell, itemValues, item); //mapper.EnchantValue(item, sell.FlatenedNBT, itemValues);
             var buyValue = 0L;
-            var enchantAtBuy = buy.Enchantments.Where(e => e.Type == item.Type).FirstOrDefault();
             if (enchantAtBuy != default && (enchantAtBuy.Level != item.Level - 1 //&& item.Level < 7
                 || Constants.EnchantToAttribute.ContainsKey(item.Type)))
             {
