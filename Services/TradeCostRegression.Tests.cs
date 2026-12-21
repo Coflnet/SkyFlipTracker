@@ -21,6 +21,28 @@ public class TradeCostRegressionTests
     private static readonly DateTime Sold = new(2026, 9, 9, 22, 31, 55, 738);
     private const long Coins = 1000001;
 
+    [TestCase("fabled", "legendary", ItemReferences.Reforge.Fabled, Tier.LEGENDARY)]
+    [TestCase("withered", "5", ItemReferences.Reforge.withered, Tier.LEGENDARY)]
+    [TestCase("future", "future", ItemReferences.Reforge.Unknown, Tier.UNKNOWN)]
+    [TestCase("9999", "9999", ItemReferences.Reforge.Unknown, Tier.UNKNOWN)]
+    public void RepeatedTradeConversionPreservesTheOriginalModifier(string modifier, string tier, ItemReferences.Reforge expected, Tier rarity)
+    {
+        var item = new PlayerState.Client.Model.Item
+        {
+            ExtraAttributes = new() { ["modifier"] = modifier, ["tier"] = tier }
+        };
+        var converter = new RepresentationConverter(NullLogger<RepresentationConverter>.Instance, null);
+
+        var first = converter.FromItemRepresent(item);
+        var second = converter.FromItemRepresent(item);
+
+        Assert.That(first.Reforge, Is.EqualTo(expected));
+        Assert.That(first.Tier, Is.EqualTo(rarity));
+        Assert.That(second.Reforge, Is.EqualTo(expected));
+        Assert.That(item.ExtraAttributes["modifier"], Is.EqualTo(modifier));
+        Assert.That(first.FlatenedNBT.ContainsKey("modifier"), Is.False);
+    }
+
     [Test]
     public void FromItemRepresentIncludesPotatoBookAlias()
     {
