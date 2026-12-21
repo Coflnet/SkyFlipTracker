@@ -371,6 +371,21 @@ public class ProfitChangeTests
     }
 
     [Test]
+    public async Task InvalidEnchantmentLevelCannotUseLevelOneQuote()
+    {
+        const string item = "ENCHANTMENT_SHARPNESS_UNKNOWN";
+        MissingPrice(item);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTMENT_SHARPNESS_1", null, 0, default))
+            .ReturnsAsync(() => new() { Median = 100 });
+        var provider = new PriceProvider(playerapi.Object, pricesApi.Object, new(), auctionsApi.Object, craftsApi.Object,
+            new(), NullLogger.Instance);
+
+        var cost = await provider.CostOf(item, "Materials");
+
+        cost.PriceUnavailable.Should().BeTrue();
+    }
+
+    [Test]
     public async Task EmptyMarketWithFiltersRetriesWithoutFilters()
     {
         MissingPrice("RUNE_HEARTSPLOSION", emptySummary: true);
