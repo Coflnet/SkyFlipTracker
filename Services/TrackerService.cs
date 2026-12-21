@@ -302,7 +302,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             var auctions = await Task.WhenAll(toRefresh.Select(async a =>
             {
                 var originalResp = await auctionsApi.ApiAuctionAuctionUuidGetWithHttpInfoAsync(a.ToString("N"));
-                return JsonConvert.DeserializeObject<ApiSaveAuction>(originalResp.RawContent);
+                return AuctionJson.Read(originalResp.RawContent);
             }));
             logger.LogInformation("Refreshing flips {auctions}", JsonConvert.SerializeObject(auctions));
             await IndexCassandra(auctions, true);
@@ -452,6 +452,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     if (buy.AuctioneerId == null)
                         logger.LogInformation($"trade check {item.buy.ItemTag}");
                     (FlipFlags flags, var change) = await CheckTrade(buy, sell);
+                    var unknownEnums = buy.HasUnknownEnums || sell is ApiSaveAuction { HasUnknownEnums: true };
+                    if (unknownEnums)
+                        flags |= FlipFlags.UncertainCost;
                     // a trade acquisition after the pet purchase is a real cost of its own, only skip without one
                     if (!flags.HasFlag(FlipFlags.ViaTrade) && await WasLastBoughtOnPet(sell, item.buy, token))
                     {
@@ -468,7 +471,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     List<PastFlip.ProfitChange> changes = new();
                     try
                     {
-                        changes = buy.HighestBidAmount < 0 ? new() : await profitChangeService.GetChanges(buy, sell).ConfigureAwait(false);
+                        changes = unknownEnums || buy.HighestBidAmount < 0 ? new() : await profitChangeService.GetChanges(buy, sell).ConfigureAwait(false);
                         if (buy.AuctioneerId == null)
                             logger.LogInformation($"trade changes retrieved  {item.buy.ItemTag}");
                         if (buy.HighestBidAmount >= 0 && buy.End > sell.End - TimeSpan.FromDays(14))
@@ -813,7 +816,9 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
 
         private static ApiSaveAuction CopyAsApiAuction(SaveAuction auction)
         {
-            return JsonConvert.DeserializeObject<ApiSaveAuction>(JsonConvert.SerializeObject(auction));
+            var copy = AuctionJson.Read(JsonConvert.SerializeObject(auction));
+            copy.HasUnknownEnums |= auction is ApiSaveAuction { HasUnknownEnums: true };
+            return copy;
         }
 
         private static Api.Client.Model.ItemSell ToItemSell(SaveAuction auction)
@@ -1270,6 +1275,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 if (logMore)
                     logger.LogInformation($"Found {purchases.Count} purchases for {item.Key.AuctioneerId} {item.Key.Tag}");
                 Api.Client.Model.BidResult previousAuction = null;
+                var previousUnknownEnums = false;
                 foreach (var purchase in purchases.OrderByDescending(p => p.End).Where(p => p.End < item.First().End))
                 {
                     var buyResp = await GetAuction(purchase.AuctionId, null, token).ConfigureAwait(false);
@@ -1283,6 +1289,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     if (sell == null && buyResp.FlatenedNBT.Count > 0)
                         continue;
                     sell = item.First();
+                    var unknownEnums = buyResp.HasUnknownEnums || sell is ApiSaveAuction { HasUnknownEnums: true };
                     var buyPrice = buyResp.HighestBidAmount;
                     var tax = profitChangeService.GetAhTax(sell.HighestBidAmount, sell.StartingBid, sell.End);
                     var changes = new List<PastFlip.ProfitChange>() { tax };
@@ -1297,6 +1304,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     // a later purchase only belongs to this sale when this purchase alone can't fill the sold stack
                     if (previousAuction != null && sell.Count > buyResp.Count)
                     {
+                        unknownEnums |= previousUnknownEnums;
                         profit -= previousAuction.HighestBid;
                         var purchaseCost = new PastFlip.ProfitChange($"Item purchase (combined stack)", -previousAuction.HighestBid)
                         {
@@ -1308,12 +1316,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                     {
                         // has sold multiple purchases in one auction
                         previousAuction = purchase;
+                        previousUnknownEnums = unknownEnums;
                         continue;
                     }
                     if (await IsRemovedDrillPart(purchase, sell))
                         return;
 
-                    if (sell.End - buyResp.End > TimeSpan.FromDays(14))
+                    if (unknownEnums || sell.End - buyResp.End > TimeSpan.FromDays(14))
                         profit = 0; // Unknown cost is flagged; older outcomes are not counted as flips.
                     var flip = new PastFlip()
                     {
@@ -1332,7 +1341,8 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                         Version = 1,
                         TargetPrice = 0,
                         FinderType = LowPricedAuction.FinderType.UNKOWN,
-                        ProfitChanges = changes
+                        ProfitChanges = changes,
+                        Flags = unknownEnums ? FlipFlags.UncertainCost : FlipFlags.None
                     };
                     if (logMore)
                         logger.LogInformation($"Found flip {flip.Profit} {flip.ItemName} {flip.SellTime} {flip.PurchaseTime} {flip.SellAuctionId} {flip.PurchaseAuctionId}");
@@ -1394,7 +1404,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                 {
 
                     var buyResp = await auctionsApi.ApiAuctionAuctionUuidGetWithHttpInfoAsync(uuid, 0, token).ConfigureAwait(false);
-                    var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(buyResp.RawContent);
+                    var buy = AuctionJson.Read(buyResp.RawContent);
                     if (buy == null)
                         throw new Exception($"could not load buy {uuid} {buyResp.StatusCode} Content: {buyResp.RawContent}");
                     return buy;

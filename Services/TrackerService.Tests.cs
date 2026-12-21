@@ -59,7 +59,8 @@ public class TrackerServiceTests
     public void DecemberAuctionValuesKeepTheirIdentity(string reforge)
     {
         var json = $$"""{"reforge":"{{reforge}}","enchantments":[{"type":"butcher","level":4}]}""";
-        var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(json);
+        var buy = AuctionJson.Read(json);
+        buy.HasUnknownEnums.Should().BeFalse();
         buy.Reforge.ToString().Should().Be(reforge);
         buy.Enchantments.Single().Type.ToString().Should().Be("butcher");
     }
@@ -180,8 +181,9 @@ public class TrackerServiceTests
         buy.Tier.Should().Be(Tier.LEGENDARY);
     }
 
-    [Test]
-    public async Task GriffinManualXpFlipStored()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task GriffinManualXpFlipStored(bool unknownReforge)
     {
         // https://sky.coflnet.com/player/c9ae33b7f1a24ecc8f11194e34bcd2e1/flips
         // sell https://sky.coflnet.com/auction/b75370d2a0804cab90fb88b4ac6aea95 (lvl 100)
@@ -245,7 +247,7 @@ public class TrackerServiceTests
                 }));
         mockAuctionsApi.Setup(x => x.ApiAuctionAuctionUuidGetWithHttpInfoAsync("eb67974a5dd3400dbe6e31773177763e", It.IsAny<int>(), It.IsAny<System.Threading.CancellationToken>()))
             .ReturnsAsync(new Api.Client.Client.ApiResponse<Api.Client.Model.ColorSaveAuction>(
-                System.Net.HttpStatusCode.OK, new Api.Client.Client.Multimap<string, string>(), null, GriffinBuy));
+                System.Net.HttpStatusCode.OK, new Api.Client.Client.Multimap<string, string>(), null, unknownReforge ? GriffinBuy.Replace("None", "future_reforge") : GriffinBuy));
 
         var trackerService = new TrackerService(
             null,
@@ -271,7 +273,14 @@ public class TrackerServiceTests
         flip.ItemTag.Should().Be("PET_GRIFFIN");
         flip.PurchaseCost.Should().Be(150_000_000);
         flip.SellPrice.Should().Be(194_950_348);
-        flip.Profit.Should().BeGreaterThan(30_000_000);
+        if (unknownReforge)
+        {
+            flip.Flags.Should().HaveFlag(FlipFlags.UncertainCost);
+            flip.Profit.Should().Be(0);
+            mockProfitChangeService.Verify(x => x.GetChanges(It.IsAny<SaveAuction>(), It.IsAny<SaveAuction>()), Times.Never);
+        }
+        else
+            flip.Profit.Should().BeGreaterThan(30_000_000);
     }
 
     /// <summary>
@@ -402,20 +411,21 @@ public class TrackerServiceTests
     /// Issue #180: a sinker taken out of a bought rod costs what the rod flip credited for it, not its last auction sale.
     /// Synthetic figures in the reported shape.
     /// </summary>
-    [Test]
-    public async Task RemovedRodPartUsesRodCreditAsPurchase()
+    [TestCase("EPIC", FlipFlags.None, 3_382_998 - 3_375_020 - 68_859)]
+    [TestCase("FUTURE_TIER", FlipFlags.UncertainCost, 0)]
+    public async Task RemovedRodPartUsesRodCreditAsPurchase(string purchaseTier, FlipFlags expectedFlags, long expectedProfit)
     {
         var savedFlips = new List<PastFlip>();
         var rod = RodFlip(RodPurchase);
-        var tracker = RodPartTracker(savedFlips, new[] { rod }, (RodPurchase, """{"uid":"aaaaaaaaaaaa","sinker.part":"stingy_sinker","sinker.uuid":"2de65430-0769-4ac6-a26a-7e3a645e0ff6"}"""));
+        var tracker = RodPartTracker(savedFlips, new[] { rod }, new RodPartFaults(PartTier: purchaseTier), (RodPurchase, LinkedRodNbt));
 
         await tracker.IndexCassandra(new[] { RodPartSell() });
 
         var flip = savedFlips.Should().ContainSingle().Subject;
         flip.PurchaseCost.Should().Be(3_375_020);
         flip.PurchaseAuctionId.Should().Be(Guid.Parse(RodPurchase));
-        flip.Profit.Should().Be(3_382_998 - 3_375_020 - 68_859);
-        flip.Flags.Should().NotHaveFlag(FlipFlags.DifferentBuyer);
+        flip.Profit.Should().Be(expectedProfit);
+        flip.Flags.Should().Be(expectedFlags);
     }
 
     /// <summary>
@@ -592,7 +602,7 @@ public class TrackerServiceTests
         claim.SerialConsistencyLevel.Should().Be(global::Cassandra.ConsistencyLevel.Serial);
     }
 
-    private sealed record RodPartFaults(bool StaleReads = false, Action BeforeSave = null, Action BeforeClaim = null, List<global::Cassandra.SimpleStatement> Statements = null);
+    private sealed record RodPartFaults(bool StaleReads = false, Action BeforeSave = null, Action BeforeClaim = null, List<global::Cassandra.SimpleStatement> Statements = null, string PartTier = "EPIC");
     private const string UnlinkedRodNbt = """{"uid":"aaaaaaaaaaaa","sinker.part":"stingy_sinker"}""";
 
     private static SaveAuction SecondRodPartSell()
@@ -696,7 +706,7 @@ public class TrackerServiceTests
                     { "aaaaaaaaaaaa", new() { new(seller: "50000000000000000000000000000005", uuid: RodPurchase, buyer: RodPartOwner, itemTag: "ROD_OF_THE_SEA", highestBid: 40_000_000, timestamp: RodPartSoldAt.AddHours(-1)) } }
                 }));
         SetupRawAuction(auctions, RodPartSell().Uuid, JsonConvert.SerializeObject(new { uuid = RodPartSell().Uuid, tag = "STINGY_SINKER", flatNbt = RodPartSell().FlatenedNBT }));
-        SetupRawAuction(auctions, StandalonePartSale, """{"uuid":"PART","tag":"STINGY_SINKER","itemName":"Stingy Sinker","end":"2026-11-19T16:30:00","auctioneerId":"20000000000000000000000000000002","highestBidAmount":3900000,"bids":[{"bidder":"40000000000000000000000000000004","amount":3900000,"timestamp":"2026-11-19T16:30:00"}],"tier":"EPIC","bin":true,"flatNbt":{"uid":"7e3a645e0ff6"}}""".Replace("PART", StandalonePartSale));
+        SetupRawAuction(auctions, StandalonePartSale, """{"uuid":"PART","tag":"STINGY_SINKER","itemName":"Stingy Sinker","end":"2026-11-19T16:30:00","auctioneerId":"20000000000000000000000000000002","highestBidAmount":3900000,"bids":[{"bidder":"40000000000000000000000000000004","amount":3900000,"timestamp":"2026-11-19T16:30:00"}],"tier":"PART_TIER","bin":true,"flatNbt":{"uid":"7e3a645e0ff6"}}""".Replace("PART_TIER", faults.PartTier).Replace("PART", StandalonePartSale));
         foreach (var (uuid, flatNbt) in rods)
             SetupRawAuction(auctions, uuid, """{"uuid":"RODID","tag":"ROD_OF_THE_SEA","itemName":"Pitchin Rod of the Sea","end":"2026-11-21T15:30:00","auctioneerId":"50000000000000000000000000000005","highestBidAmount":40000000,"bids":[{"bidder":"10000000000000000000000000000001","amount":40000000,"timestamp":"2026-11-21T15:30:00"}],"tier":"MYTHIC","bin":true,"flatNbt":NBT}""".Replace("RODID", uuid).Replace("NBT", flatNbt));
         return new TrackerService(null, NullLogger<TrackerService>.Instance, auctions.Object, null, null,
