@@ -303,31 +303,6 @@ public class ProfitChangeTests
         Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC").Amount, Is.EqualTo(-amount * 1_000));
     }
 
-    [Test]
-    public async Task BeforeReworkUsesHistoricalRecipeInsteadOfCurrentOffers()
-    {
-        var buy = CreateAuction("PET_ENDERMAN", "[Lvl 1] Enderman");
-        var sell = CreateAuction("PET_ENDERMAN", "[Lvl 1] Enderman", tier: Core.Tier.LEGENDARY);
-        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
-        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_EYE_OF_ENDER", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
-        var changes = await service.GetChanges(buy, sell);
-        Assert.That(changes.Single(c => c.Label == "Kat cost for LEGENDARY").Amount, Is.EqualTo(-39_880_000));
-        Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(-800));
-    }
-
-    [Test]
-    public async Task MissingMarketPriceUsesAvailableCraftCost()
-    {
-        var factory = new PriceProviderFactory(playerapi.Object, pricesApi.Object, craftsApi.Object, auctionsApi.Object,
-            bazaarApi.Object, NullLogger<PriceProviderFactory>.Instance);
-        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "MUTTON", CraftCost = 25.75 } });
-
-        var cost = await factory.Create(new Core.SaveAuction()).CostOf("MUTTON", "Kat materials", 16);
-
-        Assert.That(cost.Amount, Is.EqualTo(-412));
-        Assert.That(cost.Label, Is.EqualTo("Kat materials"));
-    }
-
     [TestCase("PET_RABBIT", Core.Tier.COMMON, "RAW_RABBIT", "RABBIT", 512 * 100 + 512)]
     [TestCase("PET_PIGMAN", Core.Tier.COMMON, "ENCHANTED_RAW_PORKCHOP", "ENCHANTED_PORK", 16 * 100)]
     [TestCase("PET_OCELOT", Core.Tier.COMMON, "JUNGLE_WOOD", "LOG:3", 512 * 100)]
@@ -373,6 +348,31 @@ public class ProfitChangeTests
         Assert.That(changes.Single(c => c.Label.StartsWith("Kat materials for")).Amount, Is.EqualTo(expected));
         Assert.That(changes.Single(c => c.Label.StartsWith("Kat cost for")).Amount, Is.EqualTo(-4_985));
         katApi.Verify(k => k.GetUpgradeDataAsync(0, default), Times.Never);
+    }
+
+    [Test]
+    public async Task BeforeReworkUsesHistoricalRecipeInsteadOfCurrentOffers()
+    {
+        var buy = CreateAuction("PET_ENDERMAN", "[Lvl 1] Enderman");
+        var sell = CreateAuction("PET_ENDERMAN", "[Lvl 1] Enderman", tier: Core.Tier.LEGENDARY);
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_EYE_OF_ENDER", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+        var changes = await service.GetChanges(buy, sell);
+        Assert.That(changes.Single(c => c.Label == "Kat cost for LEGENDARY").Amount, Is.EqualTo(-39_880_000));
+        Assert.That(changes.Single(c => c.Label == "Kat materials for LEGENDARY").Amount, Is.EqualTo(-800));
+    }
+
+    [Test]
+    public async Task MissingMarketPriceUsesAvailableCraftCost()
+    {
+        var factory = new PriceProviderFactory(playerapi.Object, pricesApi.Object, craftsApi.Object, auctionsApi.Object,
+            bazaarApi.Object, NullLogger<PriceProviderFactory>.Instance);
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new() { new() { ItemId = "MUTTON", CraftCost = 25.75 } });
+
+        var cost = await factory.Create(new Core.SaveAuction()).CostOf("MUTTON", "Kat materials", 16);
+
+        Assert.That(cost.Amount, Is.EqualTo(-412));
+        Assert.That(cost.Label, Is.EqualTo("Kat materials"));
     }
 
     [Test]
