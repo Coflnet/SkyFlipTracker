@@ -798,7 +798,7 @@ public class ProfitChangeService
                 && (int)c.CoreData.BaseRarity == i && (int)c.TargetRarity == (int)target);
             var tierName = target.ToString();
             var materialTitle = $"Kat materials for {tierName}";
-            int baseCost;
+            var recipe = cost?.CoreData;
             var useRecipe = cost == null || cost.MaterialCost >= 1_000_000 || level > 2;
             if (useRecipe)
             {
@@ -843,36 +843,55 @@ public class ProfitChangeService
                     continue;
                 }
                 rawCosts ??= await BulkFetchGate.Shared.Run(() => katApi.GetUpgradeDataAsync());
-                var raw = rawCosts.FirstOrDefault(c => (int)c.BaseRarity == i
+                recipe = rawCosts.FirstOrDefault(c => (int)c.BaseRarity == i
                     && string.Equals(sell.Tag, "PET_" + c.Name.Replace(' ', '_'), StringComparison.OrdinalIgnoreCase));
-                if (raw == null)
+                if (recipe == null)
                 {
                     // missing price data must not fail the whole flip, treat the upgrade cost as unknown
                     logger.LogWarning("could not find kat cost for tier {tier}({tierName}) and tag {tag} {buy} -> {sell}, skipping cost", i, (Core.Tier)rarityInt, sell.Tag, buy.Uuid, sell.Uuid);
                     continue;
                 }
-                baseCost = raw.Cost;
-                foreach (var (tag, count) in new[] { (raw.Material, raw.Amount), (raw.Material2, raw.Amount2),
-                    (raw.Material3, raw.Amount3), (raw.Material4, raw.Amount4) })
-                    if (tag != null && count > 0)
-                        yield return await priceProvider.CostOf(tag, materialTitle, count);
             }
-            else
-                baseCost = cost.CoreData.Cost;
-            var upgradeCost = baseCost * (1.0 - 0.003 * level);
+            var materials = new (string Tag, int Count)[] { (recipe.Material, recipe.Amount), (recipe.Material2, recipe.Amount2),
+                (recipe.Material3, recipe.Amount3), (recipe.Material4, recipe.Amount4) }
+                .Where(m => m.Tag != null && m.Count > 0)
+                .Select(m => (Original: m.Tag, Tag: NormalizeKatMaterial(sell.Tag, recipe, m.Tag), m.Count))
+                .ToArray();
+            // SkyCrafts calculates its aggregate from the same material IDs it returns in the recipe.
+            var repriceMaterials = useRecipe || materials.Any(m => m.Original != m.Tag);
+            if (repriceMaterials)
+                foreach (var (_, tag, count) in materials)
+                    yield return await priceProvider.CostOf(tag, materialTitle, count);
+            var upgradeCost = recipe.Cost * (1.0 - 0.003 * level);
             // The upgrade time is unavailable, so use the recorded sale time on recalculation.
             if (sell.End >= AuraKatStart && sell.End < AuraEnd)
                 upgradeCost *= 1.5;
             if (upgradeCost > 2_000_000)
                 Console.WriteLine($"kat upgrade cost for {tierName} {sell.Tag} {sell.Uuid} is {upgradeCost} at level {level} {JsonConvert.SerializeObject(cost?.CoreData)}");
             yield return new($"Kat cost for {tierName}", (long)-upgradeCost);
-            if (!useRecipe && cost.MaterialCost > 0)
+            if (!repriceMaterials && cost.MaterialCost > 0)
                 yield return new(materialTitle, (long)-cost.MaterialCost);
             if (i == (int)Core.Tier.LEGENDARY)
                 break;
         }
 
     }
+
+    private static string NormalizeKatMaterial(string petTag, Crafts.Client.Model.KatUpgradeCost recipe, string tag) => tag switch
+    {
+        "RAW_RABBIT" => "RABBIT",
+        "ENCHANTED_RAW_PORKCHOP" => "ENCHANTED_PORK",
+        "JUNGLE_WOOD" => "LOG:3",
+        "BLOCK_OF_GOLD" => "GOLD_BLOCK",
+        "END_STONE" => "ENDER_STONE",
+        "RAW_MUTTON" => "MUTTON",
+        // These packaged Sheep steps listed raw mutton for the enchanted ingredient.
+        "MUTTON" when petTag == "PET_SHEEP" && recipe.Material == tag && recipe.Material2 == "ENCHANTED_WOOL"
+            && recipe.Amount2 == recipe.Amount && (recipe.BaseRarity, recipe.Amount) is
+                (Crafts.Client.Model.Tier.UNCOMMON, 8) or (Crafts.Client.Model.Tier.RARE, 16) or (Crafts.Client.Model.Tier.EPIC, 32)
+            => "ENCHANTED_MUTTON",
+        _ => tag
+    };
 
     private int ParsePetLevel(string itemName)
     {

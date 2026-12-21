@@ -328,6 +328,53 @@ public class ProfitChangeTests
         Assert.That(cost.Label, Is.EqualTo("Kat materials"));
     }
 
+    [TestCase("PET_RABBIT", Core.Tier.COMMON, "RAW_RABBIT", "RABBIT", 512 * 100 + 512)]
+    [TestCase("PET_PIGMAN", Core.Tier.COMMON, "ENCHANTED_RAW_PORKCHOP", "ENCHANTED_PORK", 16 * 100)]
+    [TestCase("PET_OCELOT", Core.Tier.COMMON, "JUNGLE_WOOD", "LOG:3", 512 * 100)]
+    [TestCase("PET_BEE", Core.Tier.UNCOMMON, "BLOCK_OF_GOLD", "GOLD_BLOCK", 128 * 100)]
+    [TestCase("PET_ENDERMITE", Core.Tier.COMMON, "END_STONE", "ENDER_STONE", 512 * 100)]
+    [TestCase("PET_SHEEP", Core.Tier.COMMON, "RAW_MUTTON", "MUTTON", 512 * 101)]
+    [TestCase("PET_SHEEP", Core.Tier.UNCOMMON, "MUTTON", "ENCHANTED_MUTTON", 8 * 101)]
+    [TestCase("PET_SHEEP", Core.Tier.RARE, "MUTTON", "ENCHANTED_MUTTON", 16 * 101)]
+    [TestCase("PET_SHEEP", Core.Tier.EPIC, "MUTTON", "ENCHANTED_MUTTON", 32 * 101)]
+    public async Task HistoricalKatPricesCanonicalMaterials(string pet, Core.Tier from, string legacyTag, string canonicalTag, int expected)
+    {
+        var buy = CreateAuction(pet, "[Lvl 1] Pet", tier: from);
+        var sell = CreateAuction(pet, "[Lvl 1] Pet", tier: from + 1);
+        sell.End = new DateTime(2026, 12, 7, 0, 0, 0, DateTimeKind.Utc);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default)).ReturnsAsync(() => new() { Median = 1 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(canonicalTag, null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label.StartsWith("Kat materials for")).Amount, Is.EqualTo(-expected));
+        pricesApi.Verify(p => p.ApiItemPriceItemTagGetAsync(legacyTag, null, 0, default), Times.Never);
+    }
+
+    [TestCase("JUNGLE_WOOD", -51_200)]
+    [TestCase("LOG:3", -456)]
+    public async Task KatOnlyRepricesLiveTotalsFromIncorrectTags(string material, int expected)
+    {
+        var buy = CreateAuction("PET_OCELOT", "[Lvl 1] Ocelot", tier: Core.Tier.COMMON);
+        var sell = CreateAuction(buy.Tag, buy.ItemName, tier: Core.Tier.UNCOMMON);
+        sell.End = new DateTime(2026, 12, 9, 0, 0, 0, DateTimeKind.Utc);
+        var recipe = new Crafts.Client.Model.KatUpgradeCost
+        {
+            Name = "Ocelot", BaseRarity = Crafts.Client.Model.Tier.COMMON, Material = material, Amount = 512, Cost = 5_000
+        };
+        typeof(Crafts.Client.Model.KatUpgradeCost).GetProperty(nameof(recipe.ItemTag)).SetValue(recipe, buy.Tag);
+        var live = new KatUpgradeResult { CoreData = recipe, TargetRarity = Crafts.Client.Model.Tier.UNCOMMON };
+        typeof(KatUpgradeResult).GetProperty(nameof(live.MaterialCost)).SetValue(live, 456d);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(new List<KatUpgradeResult> { live });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("LOG:3", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+
+        var changes = await service.GetChanges(buy, sell);
+
+        Assert.That(changes.Single(c => c.Label.StartsWith("Kat materials for")).Amount, Is.EqualTo(expected));
+        Assert.That(changes.Single(c => c.Label.StartsWith("Kat cost for")).Amount, Is.EqualTo(-4_985));
+        katApi.Verify(k => k.GetUpgradeDataAsync(0, default), Times.Never);
+    }
+
     [Test]
     public async Task KatRecipeIncludesEveryMaterialOnce()
     {
@@ -339,7 +386,7 @@ public class ProfitChangeTests
             new() { Name = "Sheep", BaseRarity = Crafts.Client.Model.Tier.RARE, Cost = 25_000,
                 Material = "MUTTON", Amount = 16, Material2 = "ENCHANTED_WOOL", Amount2 = 16 }
         });
-        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("MUTTON", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_MUTTON", null, 0, default)).ReturnsAsync(() => new() { Median = 100 });
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("ENCHANTED_WOOL", null, 0, default)).ReturnsAsync(() => new() { Median = 250 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Single(c => c.Label == "Kat materials for EPIC (x2)").Amount, Is.EqualTo(-5_600));
