@@ -1481,7 +1481,7 @@ public class TrackerServiceTests
         // Arrange
         var trade = JsonConvert.DeserializeObject<Models.TradeModel>(ThreeItemTrade);
         trade.TimeStamp = DateTime.UtcNow;
-        var savedFlips = new List<PastFlip>();
+        var savedFlips = new System.Collections.Concurrent.ConcurrentBag<PastFlip>();
         
         // Mock all required services
         var mockSniperClient = new Mock<ISniperClient>();
