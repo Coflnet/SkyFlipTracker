@@ -59,7 +59,8 @@ public class TrackerServiceTests
     public void DecemberAuctionValuesKeepTheirIdentity(string reforge)
     {
         var json = $$"""{"reforge":"{{reforge}}","enchantments":[{"type":"butcher","level":4}]}""";
-        var buy = JsonConvert.DeserializeObject<ApiSaveAuction>(json);
+        var buy = AuctionJson.Read(json);
+        buy.HasUnknownEnums.Should().BeFalse();
         buy.Reforge.ToString().Should().Be(reforge);
         buy.Enchantments.Single().Type.ToString().Should().Be("butcher");
     }
@@ -180,8 +181,9 @@ public class TrackerServiceTests
         buy.Tier.Should().Be(Tier.LEGENDARY);
     }
 
-    [Test]
-    public async Task GriffinManualXpFlipStored()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task GriffinManualXpFlipStored(bool unknownReforge)
     {
         // https://sky.coflnet.com/player/c9ae33b7f1a24ecc8f11194e34bcd2e1/flips
         // sell https://sky.coflnet.com/auction/b75370d2a0804cab90fb88b4ac6aea95 (lvl 100)
@@ -245,7 +247,7 @@ public class TrackerServiceTests
                 }));
         mockAuctionsApi.Setup(x => x.ApiAuctionAuctionUuidGetWithHttpInfoAsync("eb67974a5dd3400dbe6e31773177763e", It.IsAny<int>(), It.IsAny<System.Threading.CancellationToken>()))
             .ReturnsAsync(new Api.Client.Client.ApiResponse<Api.Client.Model.ColorSaveAuction>(
-                System.Net.HttpStatusCode.OK, new Api.Client.Client.Multimap<string, string>(), null, GriffinBuy));
+                System.Net.HttpStatusCode.OK, new Api.Client.Client.Multimap<string, string>(), null, unknownReforge ? GriffinBuy.Replace("None", "future_reforge") : GriffinBuy));
 
         var trackerService = new TrackerService(
             null,
@@ -271,7 +273,14 @@ public class TrackerServiceTests
         flip.ItemTag.Should().Be("PET_GRIFFIN");
         flip.PurchaseCost.Should().Be(150_000_000);
         flip.SellPrice.Should().Be(194_950_348);
-        flip.Profit.Should().BeGreaterThan(30_000_000);
+        if (unknownReforge)
+        {
+            flip.Flags.Should().HaveFlag(FlipFlags.UncertainCost);
+            flip.Profit.Should().Be(0);
+            mockProfitChangeService.Verify(x => x.GetChanges(It.IsAny<SaveAuction>(), It.IsAny<SaveAuction>()), Times.Never);
+        }
+        else
+            flip.Profit.Should().BeGreaterThan(30_000_000);
     }
 
     /// <summary>

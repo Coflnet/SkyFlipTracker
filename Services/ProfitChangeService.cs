@@ -1160,6 +1160,9 @@ public class ProfitChangeService
 
 public class ApiSaveAuction : Core.SaveAuction
 {
+    [IgnoreDataMember, Newtonsoft.Json.JsonIgnore, MessagePack.IgnoreMember]
+    internal bool HasUnknownEnums { get; set; }
+
     /// <summary>
     /// 
     /// </summary>
