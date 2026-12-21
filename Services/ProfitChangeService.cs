@@ -251,16 +251,30 @@ public class ProfitChangeService
             }
             yield return removalValue;
         }
-        var newEnchantmens = sell.Enchantments?.Where(f => !buy.Enchantments?.Where(e => e.Type == f.Type && f.Level == e.Level).Any() ?? true).ToList();
-        if (newEnchantmens != null)
-            foreach (var item in newEnchantmens)
-            {
-                if (buy.Enchantments.Any(e => e.Type == Core.Enchantment.EnchantmentType.unknown && e.Level == item.Level))
-                    continue; // skip unkown enchants that would match
-                PastFlip.ProfitChange found = await GetCostForEnchant(item, buy, sell);
-                if (found != null)
-                    yield return found;
-            }
+        const Core.Enchantment.EnchantmentType unknownEnchant = Core.Enchantment.EnchantmentType.unknown;
+        var buyEnchants = buy.Enchantments ?? [];
+        var sellEnchants = sell.Enchantments ?? [];
+        var pricedEnchants = new List<(Core.Enchantment Enchant, PastFlip.ProfitChange Cost)>();
+        foreach (var enchant in sellEnchants.Where(e => e.Type != unknownEnchant && !buyEnchants.Any(b => b.Type == e.Type && b.Level == e.Level)))
+            pricedEnchants.Add((enchant, await GetCostForEnchant(enchant, buy, sell)));
+
+        // A stored unknown can account for one sale enchantment of the same level.
+        var unknownLevels = buyEnchants.Where(e => e.Type == unknownEnchant).Select(e => e.Level).ToList();
+        foreach (var enchant in sellEnchants.Where(e => e.Type == unknownEnchant))
+            unknownLevels.Remove(enchant.Level);
+        foreach (var level in unknownLevels)
+        {
+            var match = pricedEnchants
+                .Where(e => e.Enchant.Level == level && (e.Cost == null || e.Cost.Amount <= 0)
+                    && !buyEnchants.Any(b => b.Type == e.Enchant.Type))
+                .OrderByDescending(e => e.Cost == null || e.Cost.PriceUnavailable)
+                .ThenByDescending(e => e.Cost?.Amount ?? 0)
+                .FirstOrDefault();
+            pricedEnchants.Remove(match);
+        }
+        foreach (var (_, cost) in pricedEnchants)
+            if (cost != null)
+                yield return cost;
         var reforgeName = sell.Reforge.ToString().ToLower().Replace("_", "");
         if (sell.Reforge == Core.ItemReferences.Reforge.warped_on_aote)
         {
@@ -941,7 +955,7 @@ public class ProfitChangeService
                 for (var level = 1; level <= item.Level; level++)
                     itemValues[$"{prefix}_{level}"] = npcPrice * Math.Pow(2, level - 1);
             }
-            var enchantAtBuy = buy.Enchantments.FirstOrDefault(e => e.Type == item.Type);
+            var enchantAtBuy = buy.Enchantments?.FirstOrDefault(e => e.Type == item.Type);
             var startLevel = enchantAtBuy?.Level ?? 0;
             var (upgradeItem, upgradeCount, prerequisiteBook) = (item.Type, item.Level, startLevel) switch
             {

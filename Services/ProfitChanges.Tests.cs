@@ -1503,6 +1503,55 @@ public class ProfitChangeTests
         Assert.That(changes[1].Amount, Is.EqualTo(-75_000_000));
     }
 
+    [TestCase(0, false)]
+    [TestCase(1_000_000, false)]
+    [TestCase(1_000_000, true)]
+    public async Task UnknownPurchaseEnchantMatchesAtMostOneSaleEnchant(int lootingPrice, bool saleStillHasUnknown)
+    {
+        var buy = CreateAuction("STARRED_SHADOW_FURY");
+        buy.Enchantments = [new(Enchant.ultimate_combo, 5), new(Enchant.unknown, 5)];
+        var sell = CreateAuction("STARRED_SHADOW_FURY");
+        sell.Enchantments = [new(Enchant.ultimate_soul_eater, 5), new(Enchant.looting_new, 5)];
+        if (saleStillHasUnknown)
+            sell.Enchantments.Add(new(Enchant.unknown, 5));
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+        [
+            new("ENCHANTMENT_ULTIMATE_SOUL_EATER_5", 20_120_400, sellPrice: 17_895_068.9),
+            new("ENCHANTMENT_LOOTING_NEW_5", lootingPrice, sellPrice: lootingPrice)
+        ]);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        var enchants = changes.Where(c => c.Label.StartsWith("Enchant")).ToList();
+        enchants.Should().Contain(c => c.Label == "Enchant ultimate_soul_eater 5" && c.Amount == -17_895_068);
+        enchants.Count.Should().Be(saleStillHasUnknown ? 2 : 1);
+        if (saleStillHasUnknown)
+            enchants.Should().Contain(c => c.Label == "Enchant looting_new 5" && c.Amount == -lootingPrice);
+    }
+
+    [Test]
+    public async Task UnknownPurchaseEnchantDoesNotHideKnownUpgradeOrCredit()
+    {
+        var buy = CreateAuction("PROMISING_SPADE");
+        buy.FlatenedNBT["blocksBroken"] = "25000";
+        buy.Enchantments = [new(Enchant.sharpness, 4), new(Enchant.unknown, 5)];
+        var sell = CreateAuction("PROMISING_SPADE");
+        sell.FlatenedNBT["blocksBroken"] = "20000";
+        sell.Enchantments = [new(Enchant.efficiency, 5), new(Enchant.sharpness, 5), new(Enchant.looting_new, 5)];
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+        [
+            new("ENCHANTMENT_SHARPNESS_4", 100_000, sellPrice: 100_000),
+            new("ENCHANTMENT_SHARPNESS_5", 200_000, sellPrice: 200_000),
+            new("ENCHANTMENT_LOOTING_NEW_5", 1_000_000, sellPrice: 1_000_000)
+        ]);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.Label == "Mined 5000 blocks" && c.Amount == 5_000);
+        changes.Should().Contain(c => c.Label.StartsWith("Enchant sharpness") && c.Amount < 0);
+        changes.Should().NotContain(c => c.Label.StartsWith("Enchant looting_new"));
+    }
+
     [Test]
     public async Task EnchantUpgradeNonCobineDedication()
     {
