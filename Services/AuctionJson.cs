@@ -47,10 +47,10 @@ internal static class AuctionJson
     {
         public override object ReadJson(JsonReader reader, Type type, object existingValue, JsonSerializer serializer)
         {
-            if (reader.TokenType is JsonToken.String or JsonToken.Integer
-                && (!Enum.TryParse(type, reader.Value.ToString(), true, out var value) || !Enum.IsDefined(type, value)))
-                throw new UnknownAuctionEnum();
-            return base.ReadJson(reader, type, existingValue, serializer);
+            if (reader.TokenType is not (JsonToken.String or JsonToken.Integer))
+                return base.ReadJson(reader, type, existingValue, serializer);
+            return Enum.TryParse(type, reader.Value.ToString(), true, out var value) && Enum.IsDefined(type, value)
+                ? value : throw new UnknownAuctionEnum();
         }
     }
 

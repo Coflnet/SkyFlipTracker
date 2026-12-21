@@ -461,7 +461,7 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
                         logger.LogInformation("Skipping sell {sellUuid} {tag}: last bought as held item, counted in the pet flip", sell.Uuid, sell.Tag);
                         return;
                     }
-                    var removedFromRod = !unknownEnums && !flags.HasFlag(FlipFlags.ViaTrade) && await UseRodRemovalAsPurchase(buy, sell, item.buy, orderedSells, token);
+                    var removedFromRod = !flags.HasFlag(FlipFlags.ViaTrade) && await UseRodRemovalAsPurchase(buy, sell, item.buy, orderedSells, token);
                     if (removedFromRod)
                         flags &= ~FlipFlags.DifferentBuyer; // the purchase is now the seller's own rod
                     var purchaseId = GetId(buy.Uuid);
