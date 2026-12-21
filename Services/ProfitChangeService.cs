@@ -783,7 +783,8 @@ public class ProfitChangeService
         List<Crafts.Client.Model.KatUpgradeResult> allCosts = [];
         List<Crafts.Client.Model.KatUpgradeCost> rawCosts = null;
         // A sale before 0.28 cannot have used the new recipes. The actual upgrade timestamp isn't recorded.
-        if (sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc))
+        var historical = sell.End != default && sell.End < new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc);
+        if (historical)
             rawCosts = BeforePetRework.Value;
         else
             allCosts = await BulkFetchGate.Shared.Run(() => katApi.GetAllKatAsync(0, default))
@@ -855,7 +856,7 @@ public class ProfitChangeService
             var materials = new (string Tag, int Count)[] { (recipe.Material, recipe.Amount), (recipe.Material2, recipe.Amount2),
                 (recipe.Material3, recipe.Amount3), (recipe.Material4, recipe.Amount4) }
                 .Where(m => m.Tag != null && m.Count > 0)
-                .Select(m => (Original: m.Tag, Tag: NormalizeKatMaterial(sell.Tag, recipe, m.Tag), m.Count))
+                .Select(m => (Original: m.Tag, Tag: NormalizeKatMaterial(m.Tag, historical && sell.Tag == "PET_SHEEP"), m.Count))
                 .ToArray();
             // SkyCrafts calculates its aggregate from the same material IDs it returns in the recipe.
             var repriceMaterials = useRecipe || materials.Any(m => m.Original != m.Tag);
@@ -877,7 +878,7 @@ public class ProfitChangeService
 
     }
 
-    private static string NormalizeKatMaterial(string petTag, Crafts.Client.Model.KatUpgradeCost recipe, string tag) => tag switch
+    private static string NormalizeKatMaterial(string tag, bool historicalSheep) => tag switch
     {
         "RAW_RABBIT" => "RABBIT",
         "ENCHANTED_RAW_PORKCHOP" => "ENCHANTED_PORK",
@@ -885,11 +886,8 @@ public class ProfitChangeService
         "BLOCK_OF_GOLD" => "GOLD_BLOCK",
         "END_STONE" => "ENDER_STONE",
         "RAW_MUTTON" => "MUTTON",
-        // These packaged Sheep steps listed raw mutton for the enchanted ingredient.
-        "MUTTON" when petTag == "PET_SHEEP" && recipe.Material == tag && recipe.Material2 == "ENCHANTED_WOOL"
-            && recipe.Amount2 == recipe.Amount && (recipe.BaseRarity, recipe.Amount) is
-                (Crafts.Client.Model.Tier.UNCOMMON, 8) or (Crafts.Client.Model.Tier.RARE, 16) or (Crafts.Client.Model.Tier.EPIC, 32)
-            => "ENCHANTED_MUTTON",
+        // In the frozen Sheep recipes the raw ingredient is RAW_MUTTON. MUTTON denotes the enchanted steps.
+        "MUTTON" when historicalSheep => "ENCHANTED_MUTTON",
         _ => tag
     };
 
