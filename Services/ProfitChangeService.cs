@@ -265,10 +265,9 @@ public class ProfitChangeService
         foreach (var level in unknownLevels)
         {
             var match = pricedEnchants
-                .Where(e => e.Enchant.Level == level && (e.Cost == null || e.Cost.Amount <= 0)
+                .Where(e => e.Enchant.Level == level && (e.Cost == null || e.Cost is { Amount: <= 0, PriceUnavailable: false })
                     && !buyEnchants.Any(b => b.Type == e.Enchant.Type))
-                .OrderByDescending(e => e.Cost == null || e.Cost.PriceUnavailable)
-                .ThenByDescending(e => e.Cost?.Amount ?? 0)
+                .OrderByDescending(e => e.Cost?.Amount ?? 0)
                 .FirstOrDefault();
             pricedEnchants.Remove(match);
         }
