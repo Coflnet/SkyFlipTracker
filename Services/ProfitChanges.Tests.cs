@@ -399,6 +399,22 @@ public class ProfitChangeTests
         ProfitMetricProjection.MeasuredProfit(flip).Should().Be(3_000_000 - 525_000 - 391_200);
     }
 
+    [Test]
+    public async Task MissingReforgePriceKeepsPurchaseButExcludesProfit()
+    {
+        MissingPrice("WITHER_BLOOD");
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => new());
+        var sell = CreateAuction("ROD_OF_LEGENDS", highestBidAmount: 13_000_000);
+        sell.Reforge = Core.ItemReferences.Reforge.withered;
+
+        var flip = await IndexAuction(sell);
+
+        flip.PurchaseCost.Should().Be(10_000_000);
+        flip.Flags.Should().Be(Models.FlipFlags.UncertainCost);
+        flip.Profit.Should().Be(0);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("WITHER_BLOOD price unavailable") && c.Amount == -25_000);
+    }
+
     private async Task<PastFlip> IndexAuction(Core.SaveAuction sell, string buyReforge = "None", Dictionary<string, string> buyNbt = null,
         List<Core.Enchantment> buyEnchants = null, DateTime? soldAt = null, string buyTier = "EPIC")
     {

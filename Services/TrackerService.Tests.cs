@@ -495,15 +495,16 @@ public class TrackerServiceTests
     /// <summary>
     /// An older rod already priced the sinker when the rod acquired later is stored: the newer credit replaces it.
     /// </summary>
-    [Test]
-    public async Task RemovedRodPartMovesToNewerRodStoredLater()
+    [TestCase(FlipFlags.None)]
+    [TestCase(FlipFlags.UncertainCost)]
+    public async Task RemovedRodPartMovesToNewerRodStoredLater(FlipFlags flags)
     {
         var savedFlips = new List<PastFlip>();
         const string olderRod = "dddddddddddd4ddd8ddddddddddddddd";
         var older = RodFlip(olderRod, purchasedHoursAgo: 3, soldMinutesAgo: 30, credit: 3_500_000);
         var part = new PastFlip
         {
-            Flipper = Guid.Parse(RodPartOwner), ItemTag = "STINGY_SINKER", Uid = 7,
+            Flags = flags, Flipper = Guid.Parse(RodPartOwner), ItemTag = "STINGY_SINKER", Uid = 7,
             PurchaseAuctionId = Guid.Parse(olderRod), PurchaseCost = 3_500_000, PurchaseTime = older.PurchaseTime,
             SellAuctionId = Guid.Parse(RodPartSell().Uuid), SellPrice = 3_382_998, SellTime = RodPartSoldAt,
             ProfitChanges = new List<PastFlip.ProfitChange> { new("ah tax", -68_859) }
@@ -514,7 +515,7 @@ public class TrackerServiceTests
 
         part.PurchaseCost.Should().Be(3_375_020);
         part.PurchaseAuctionId.Should().Be(Guid.Parse(RodPurchase));
-        part.Profit.Should().Be(3_382_998 - 3_375_020 - 68_859);
+        part.Profit.Should().Be(flags == FlipFlags.UncertainCost ? 0 : 3_382_998 - 3_375_020 - 68_859);
     }
 
     /// <summary>
