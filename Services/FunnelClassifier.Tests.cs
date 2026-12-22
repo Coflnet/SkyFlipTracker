@@ -125,6 +125,27 @@ public class FunnelClassifierTests
         finding.TimeSource.Should().Be("flip");
     }
 
+    [TestCase(LowPricedAuction.FinderType.SNIPER, 3)]
+    [TestCase(LowPricedAuction.FinderType.Rust, 0)]
+    public void RepeatedFinderWithoutContextUsesEarliestStoredFlip(LowPricedAuction.FinderType finder, int storeDelay)
+    {
+        var first = Sold.AddSeconds(-5);
+        var input = new FunnelInput
+        {
+            AuctionSold = true,
+            Flips =
+            [
+                new Flip { FinderType = finder, Timestamp = Sold.AddSeconds(5), TargetPrice = 20 },
+                new Flip { FinderType = finder, Timestamp = first, TargetPrice = 10 }
+            ]
+        };
+
+        var result = FunnelClassifier.Classify(input, [SoldEvent()], BuyerSet);
+
+        result.FirstFound.Should().Be(first.AddSeconds(-storeDelay));
+        result.Findings.Single().TargetPrice.Should().Be(10);
+    }
+
     [Test]
     public void ExternalWithContextKeepsContextTime()
     {
@@ -218,4 +239,50 @@ public class FunnelClassifierTests
             aggregated.BuyerSendLeadSeconds.Should().Be(raw.BuyerSendLeadSeconds);
         }
     }
+
+    /// <summary>
+    /// Blaze Talisman c9846d8b: the flip was stored 7.6 s before the sale, a later re-check overwrote the context
+    /// with a found time 35 s after the sale, so the auction was reported as found after it sold
+    /// </summary>
+    [Test]
+    public void ContextOverwrittenByLaterFindUsesTheFirstStoredFlip()
+    {
+        var input = new FunnelInput
+        {
+            AuctionSold = true,
+            Contexts = [Context(35)],
+            Flips = [new Flip { FinderType = LowPricedAuction.FinderType.SNIPER, Timestamp = Sold.AddSeconds(-4.6), TargetPrice = 5 }]
+        };
+        var result = FunnelClassifier.Classify(input, [SoldEvent(), Ev(FlipEventType.FLIP_RECEIVE, Other, 3.6)], BuyerSet);
+        result.FirstFound.Should().Be(Sold.AddSeconds(-7.6));
+        result.Findings.Single().TimeSource.Should().Be("flip");
+        result.Verdict.Should().Be(FunnelVerdict.SentAfterSold);
+    }
+
+    [Test]
+    public void ContextWrittenBeforeItsFlipKeepsTheContextTime()
+    {
+        var input = new FunnelInput
+        {
+            AuctionSold = true,
+            Contexts = [Context(-10)],
+            Flips = [new Flip { FinderType = LowPricedAuction.FinderType.SNIPER, Timestamp = Sold.AddSeconds(-10.1), TargetPrice = 5 }]
+        };
+        var finding = FunnelClassifier.Classify(input, [SoldEvent()], BuyerSet).Findings.Single();
+        finding.FoundTime.Should().Be(Sold.AddSeconds(-10));
+        finding.TimeSource.Should().Be("finder_context");
+    }
+
+    [Test]
+    public void FoundTimeIsNeverAfterTheFirstSend()
+    {
+        var result = FunnelClassifier.Classify(Input(18), [SoldEvent(), Ev(FlipEventType.FLIP_RECEIVE, Other, 3.8)], BuyerSet);
+        result.FirstFound.Should().Be(Sold.AddSeconds(3.8));
+        result.Timings.FoundToFirstReceiveSeconds.Should().Be(0);
+    }
+
+    [Test]
+    public void SendBeforeTheSaleWithLateContextIsNotFoundAfterSold()
+        => FunnelClassifier.Classify(Input(20), [SoldEvent(), Ev(FlipEventType.FLIP_RECEIVE, Other, -2)], BuyerSet)
+            .Verdict.Should().Be(FunnelVerdict.SentNotClicked);
 }

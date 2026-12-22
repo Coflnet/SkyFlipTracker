@@ -103,8 +103,10 @@ public class PriceProvider : IPriceProvider
             return price?.Median;
 
         var levelIndex = item.LastIndexOf('_') + 1;
+        if (!int.TryParse(item.AsSpan(levelIndex), out var level) || level <= 1)
+            return null;
         var levelOne = await GetPrice(pricesApi, item[..levelIndex] + "1");
-        return levelOne?.Median * int.Parse(item[levelIndex..]);
+        return levelOne?.Median * level;
     }
 
     internal static async Task<PriceSumary> GetPrice(IPricesApi api, string item, Dictionary<string, string> filters = null)
