@@ -603,24 +603,12 @@ public class ProfitChangeService
         }
         if (item.Key == "exp")
         {
-            var endLevel = "100";
-            var maxExpForPet = ExpPetMaxLevel;
-            if (sell.Tag == "PET_GOLDEN_DRAGON")
+            var goldenDragon = sell.Tag == "PET_GOLDEN_DRAGON";
+            var maxExp = goldenDragon ? ExpMaxLevelGoldenDragon : ExpPetMaxLevel;
+            var addedExp = Math.Min(ParseFloat(item.Value), maxExp) - ParseFloat(valueOnBuy.Value ?? "0");
+            var wisp = sell.Tag.EndsWith("_WISP");
+            if (wisp)
             {
-                endLevel = "200";
-                maxExpForPet = ExpMaxLevelGoldenDragon;
-            }
-            var level1Cost = await pricesApi.ApiItemPriceItemTagGetAsync(sell.Tag, new() { { "PetLevel", "1" }, { "Rarity", "LEGENDARY" } });
-            var level100Cost = await pricesApi.ApiItemPriceItemTagGetAsync(sell.Tag,
-                    new() { { "PetLevel", endLevel }, { "Rarity", "LEGENDARY" }, { "PetItem", "NOT_TIER_BOOST" } }) ?? new();
-            var perExpCost = (float)((level100Cost?.Median ?? 10) - (level1Cost?.Median ?? 0)) / maxExpForPet;
-            var currentExp = ParseFloat(item.Value);
-            float addedExp = Math.Min(currentExp, maxExpForPet) - ParseFloat(valueOnBuy.Value ?? "0");
-            if (sell.Tag.EndsWith("_WISP"))
-            {
-                // can get exp with hypergolic gabagool
-                var gabagoolCost = await pricesApi.ApiItemPriceItemTagGetAsync("HYPERGOLIC_GABAGOOL");
-                perExpCost = Math.Min(perExpCost, gabagoolCost.Median / 3276800);
                 if (buy.Tier < Core.Tier.RARE && sell.Tier >= Core.Tier.RARE)
                     addedExp += 2055220; // exp to get uncommon to lvl 80 and upgrade
                 if (buy.Tier < Core.Tier.EPIC && sell.Tier >= Core.Tier.EPIC)
@@ -628,12 +616,27 @@ public class ProfitChangeService
                 if (buy.Tier < Core.Tier.LEGENDARY && sell.Tier >= Core.Tier.LEGENDARY)
                     addedExp += 4234500; // exp to get epic to lvl 80 and upgrade
             }
-            if (addedExp > 0)
-                yield return new PastFlip.ProfitChange()
+            if (addedExp <= 0)
+                yield break;
+
+            var title = $"Exp cost for {addedExp} exp";
+            var start = await PriceProvider.GetPrice(pricesApi, sell.Tag, new() { { "PetLevel", "1" }, { "Rarity", "LEGENDARY" } });
+            var end = await PriceProvider.GetPrice(pricesApi, sell.Tag, new() { { "PetLevel", goldenDragon ? "200" : "100" },
+                { "Rarity", "LEGENDARY" }, { "PetItem", "NOT_TIER_BOOST" } });
+            float? perExpCost = start == null || end == null ? null : (float)(end.Median - start.Median) / maxExp;
+            if (wisp)
+            {
+                // Lower-tier Wisps can have a fuel quote but no legendary sales under their tag.
+                var fuel = await PriceProvider.GetPrice(pricesApi, "HYPERGOLIC_GABAGOOL");
+                if (fuel != null)
                 {
-                    Label = $"Exp cost for {addedExp} exp",
-                    Amount = -(long)(perExpCost * addedExp)
-                };
+                    var fuelCost = fuel.Median / 3_276_800f;
+                    perExpCost = Math.Min(perExpCost ?? fuelCost, fuelCost);
+                }
+            }
+            yield return perExpCost.HasValue
+                ? new PastFlip.ProfitChange(title, -(long)(perExpCost.Value * addedExp))
+                : PastFlip.ProfitChange.Unavailable(title, sell.Tag);
         }
         if (Constants.AttributeKeys.Contains(item.Key))
         {
@@ -828,8 +831,6 @@ public class ProfitChangeService
                 // special pet upgrades 
                 if (sell.Tag.EndsWith("_WISP"))
                 {
-                    var allCrafts = await BulkFetchGate.Shared.Run(() => craftsApi.GetAllAsync());
-                    Console.WriteLine($"wisp upgrade stone for {i}({(Core.Tier)rarityInt}) {sell.Tag}");
                     var kind = (Core.Tier)i switch
                     {
                         Core.Tier.UNCOMMON => "FROST",
@@ -837,23 +838,11 @@ public class ProfitChangeService
                         Core.Tier.EPIC => "SUBZERO",
                         _ => null
                     };
-                    if (kind == null)
-                    {
-                        logger.LogWarning("could not find wisp upgrade stone for tier {tier}({tierName}) and tag {tag}, skipping cost", i, (Core.Tier)rarityInt, sell.Tag);
-                        continue;
-                    }
-                    // craft cost is used because subZero can't be/isn't traded
-                    var craft = allCrafts.Where(c => c.ItemId == $"UPGRADE_STONE_{kind}").FirstOrDefault();
-                    if (craft == null)
-                    {
-                        logger.LogWarning("could not find craft for wisp UPGRADE_STONE_{kind} on tag {tag}, skipping cost", kind, sell.Tag);
-                        continue;
-                    }
-                    yield return new PastFlip.ProfitChange()
-                    {
-                        Label = $"Wisp upgrade stone for {kind}",
-                        Amount = (long)-craft.CraftCost
-                    };
+                    var stone = $"UPGRADE_STONE_{kind}";
+                    var price = kind == null ? null : await PriceProvider.GetCraftCost(craftsApi, stone, logger);
+                    yield return price.HasValue
+                        ? new PastFlip.ProfitChange($"Wisp upgrade stone for {kind}", -(long)price.Value)
+                        : PastFlip.ProfitChange.Unavailable(materialTitle, kind == null ? sell.Tag : stone);
                     continue;
                 }
                 rawCosts ??= await BulkFetchGate.Shared.Run(() => katApi.GetUpgradeDataAsync());
@@ -861,8 +850,7 @@ public class ProfitChangeService
                     && string.Equals(sell.Tag, "PET_" + c.Name.Replace(' ', '_'), StringComparison.OrdinalIgnoreCase));
                 if (raw == null)
                 {
-                    // missing price data must not fail the whole flip, treat the upgrade cost as unknown
-                    logger.LogWarning("could not find kat cost for tier {tier}({tierName}) and tag {tag} {buy} -> {sell}, skipping cost", i, (Core.Tier)rarityInt, sell.Tag, buy.Uuid, sell.Uuid);
+                    yield return PastFlip.ProfitChange.Unavailable(materialTitle, sell.Tag);
                     continue;
                 }
                 baseCost = raw.Cost;

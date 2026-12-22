@@ -147,7 +147,7 @@ public class ProfitChangeTests
 
         var changes = await service.GetChanges(buy, sell);
 
-        changes.Any(c => c.Label.StartsWith("Kat")).Should().BeFalse(JsonConvert.SerializeObject(changes));
+        changes.Should().Contain(c => c.Label.Contains("PET_NOT_IN_KAT_DATA") && c.PriceUnavailable);
     }
 
     [TestCase("PET_SKIN_BLACK_CAT_CATGIRL", false)]
@@ -566,7 +566,7 @@ public class ProfitChangeTests
         var sell = new Core.SaveAuction()
         {
             Uuid = Guid.NewGuid().ToString("N"),
-            Tag = "PET_SUBSERO_WISP",
+            Tag = "PET_SUBZERO_WISP",
             HighestBidAmount = 1000,
             FlatenedNBT = new() { { "exp", "2" } },
             Tier = Core.Tier.LEGENDARY
@@ -2030,6 +2030,68 @@ public class ProfitChangeTests
     }
 
     [Test]
+    public async Task MissingKatRecipeExcludesProfit()
+    {
+        var sell = CreateAuction("PET_SHEEP", "[Lvl 1] Sheep", 13_000_000, Core.Tier.LEGENDARY);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(() => []);
+        katApi.Setup(k => k.GetUpgradeDataAsync(0, default)).ReturnsAsync(() => []);
+
+        var flip = await IndexAuction(sell);
+
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.Profit.Should().Be(0);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("LEGENDARY") && c.Label.Contains("price unavailable"));
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task MissingPetLevelQuoteDoesNotCreditExperience(bool emptySummary)
+    {
+        var sell = CreateAuction("PET_BAT", highestBidAmount: 13_000_000);
+        sell.FlatenedNBT["exp"] = ProfitChangeService.ExpPetMaxLevel.ToString();
+        MissingPrice(sell.Tag, emptySummary);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(sell.Tag,
+            It.Is<Dictionary<string, string>>(f => f["PetLevel"] == "1"), 0, default))
+            .ReturnsAsync(() => new() { Median = 5_000_000 });
+
+        var flip = await IndexAuction(sell);
+
+        flip.Profit.Should().Be(0);
+        flip.Flags.Should().HaveFlag(Models.FlipFlags.UncertainCost);
+        flip.ProfitChanges.Should().Contain(c => c.Label.Contains("PET_BAT price unavailable") && c.Amount == 0);
+    }
+
+    [TestCase(2_000_000)]
+    [TestCase(0)]
+    public async Task FrostWispWithoutLevelQuotesUsesFuel(int fuelPrice)
+    {
+        var buy = CreateAuction("PET_FROST_WISP", tier: Core.Tier.RARE);
+        var sell = CreateAuction(buy.Tag, tier: buy.Tier);
+        sell.FlatenedNBT["exp"] = "3276800";
+        MissingPrice(sell.Tag);
+        pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync("HYPERGOLIC_GABAGOOL", null, 0, default))
+            .ReturnsAsync(() => new() { Median = fuelPrice });
+
+        var exp = (await service.GetChanges(buy, sell)).Single(c => c.Label.StartsWith("Exp cost"));
+
+        exp.Amount.Should().Be(-fuelPrice);
+        exp.PriceUnavailable.Should().Be(fuelPrice == 0);
+    }
+
+    [Test]
+    public async Task MissingWispStoneIsNotFree()
+    {
+        var buy = CreateAuction("PET_DROPLET_WISP", tier: Core.Tier.UNCOMMON);
+        var sell = CreateAuction("PET_FROST_WISP", tier: Core.Tier.RARE);
+        katApi.Setup(k => k.GetAllKatAsync(0, default)).ReturnsAsync(() => []);
+        craftsApi.Setup(c => c.GetAllAsync(0, default)).ReturnsAsync(() => []);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.PriceUnavailable && c.Label.Contains("UPGRADE_STONE_FROST"));
+    }
+
+    [Test]
     public async Task AddedExp()
     {
         var buy = new Core.SaveAuction()
@@ -2145,7 +2207,7 @@ public class ProfitChangeTests
             , 800_000_000);
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-50907660));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-201_200 - (long)(ProfitChangeService.ExpPetMaxLevel * (8_000_000f / 3_276_800))));
     }
 
     [Test]
