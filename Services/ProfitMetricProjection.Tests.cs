@@ -129,7 +129,7 @@ public class ProfitMetricProjectionTests
         try
         {
             using var http = new System.Net.Http.HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(30) };
-            var body = await http.GetStringAsync("/metrics");
+            var body = await FirstSnapshot(http);
             Assert.That(body, Does.Contain($"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow:yyyy-MM-dd}\"}} 100"));
             Assert.That(body, Does.Contain($"sky_fliptracker_realized_profit_coins{{day=\"{DateTime.UtcNow.AddDays(-1):yyyy-MM-dd}\"}} 75"), "Closed days remain exported after midnight and receive late corrections.");
             Assert.That(body, Does.Not.Contain(owner.ToString()));
@@ -140,6 +140,20 @@ public class ProfitMetricProjectionTests
                 "The normal application's public metric registry must not acquire business data.");
         }
         finally { using var stop = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(5)); await exporter.StopAsync(stop.Token); }
+    }
+
+    /// <summary>The first snapshot is computed in the background; until then the exporter answers 503.</summary>
+    private static async Task<string> FirstSnapshot(System.Net.Http.HttpClient http)
+    {
+        for (var attempt = 0; attempt < 60; attempt++)
+        {
+            var response = await http.GetAsync("/metrics");
+            if (response.IsSuccessStatusCode) return await response.Content.ReadAsStringAsync();
+            Assert.That(response.StatusCode, Is.EqualTo(System.Net.HttpStatusCode.ServiceUnavailable));
+            await Task.Delay(500);
+        }
+        Assert.Fail("No profit snapshot within 30 seconds.");
+        return null;
     }
 
     private sealed class MissingSource

@@ -21,36 +21,26 @@ public class TradeCostRegressionTests
     private static readonly DateTime Sold = new(2026, 9, 9, 22, 31, 55, 738);
     private const long Coins = 1000001;
 
-    [TestCase(true, 12_748_799)]
-    [TestCase(false, 14_999_999)]
-    public async Task UnreforgedBalTradePurchaseKeepsMeasuredProfit(bool auction, long expected)
+    [TestCase("fabled", "legendary", ItemReferences.Reforge.Fabled, Tier.LEGENDARY)]
+    [TestCase("withered", "5", ItemReferences.Reforge.withered, Tier.LEGENDARY)]
+    [TestCase("future", "future", ItemReferences.Reforge.Unknown, Tier.UNKNOWN)]
+    [TestCase("9999", "9999", ItemReferences.Reforge.Unknown, Tier.UNKNOWN)]
+    public void RepeatedTradeConversionPreservesTheOriginalModifier(string modifier, string tier, ItemReferences.Reforge expected, Tier rarity)
     {
-        var trade = CreateTrade(60_000_000, [BundleBuy.Single(i => i.Tag == "PET_BAL")], (_, _) => 0);
-        var sell = Sale(trade, 0, 75_000_000);
-        if (auction)
+        var item = new PlayerState.Client.Model.Item
         {
-            sell.Uuid = Guid.NewGuid().ToString("N");
-            sell.Reforge = ItemReferences.Reforge.None;
-        }
-        var changes = new ProfitChangeService(null, null, null, NullLogger<ProfitChangeService>.Instance,
-            null, null, null, Mock.Of<IPriceProviderFactory>(), null);
-
-        var flip = (await IndexSales(trade, [sell], null, changes)).Single();
-
-        Assert.That(flip.PurchaseCost, Is.EqualTo(60_000_000));
-        Assert.That(ProfitMetricProjection.MeasuredProfit(flip), Is.EqualTo(expected));
-        Assert.That(flip.Flags.HasFlag(FlipFlags.UncertainCost), Is.False);
-    }
-
-    [TestCase(null, ItemReferences.Reforge.None)]
-    [TestCase("future", ItemReferences.Reforge.Unknown)]
-    [TestCase("withered", ItemReferences.Reforge.withered)]
-    public void TradeModifierDistinguishesNullFromUnknown(string modifier, ItemReferences.Reforge expected)
-    {
+            ExtraAttributes = new() { ["modifier"] = modifier, ["tier"] = tier }
+        };
         var converter = new RepresentationConverter(NullLogger<RepresentationConverter>.Instance, null);
-        var auction = converter.FromItemRepresent(new() { ExtraAttributes = new() { ["modifier"] = modifier } });
 
-        Assert.That(auction.Reforge, Is.EqualTo(expected));
+        var first = converter.FromItemRepresent(item);
+        var second = converter.FromItemRepresent(item);
+
+        Assert.That(first.Reforge, Is.EqualTo(expected));
+        Assert.That(first.Tier, Is.EqualTo(rarity));
+        Assert.That(second.Reforge, Is.EqualTo(expected));
+        Assert.That(item.ExtraAttributes["modifier"], Is.EqualTo(modifier));
+        Assert.That(first.FlatenedNBT.ContainsKey("modifier"), Is.False);
     }
 
     [Test]

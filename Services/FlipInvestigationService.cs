@@ -190,11 +190,7 @@ public class FlipInvestigationService
         timeline.Receivers = result.Receivers;
 
         if (includeOutsped)
-        {
-            var (outsped, outspedWarning) = await Guarded(async () => (await storage.GetOutspedFlips()).Where(o => o.TriggeredBy == auction).ToList(), "outsped flips", TimeSpan.FromSeconds(20));
-            Add(warnings, outspedWarning);
-            funnel.Outsped = outsped ?? [];
-        }
+            await AddOutsped(funnel, auction);
         if (result.Verdict is FunnelVerdict.NotSoldYet or FunnelVerdict.Unknown)
         {
             var (unsold, unsoldWarning) = await Guarded(async () => ToInfo(await storage.GetUnsoldFlip(uid)), "unsold flip", ExternalTimeout);
@@ -202,6 +198,21 @@ public class FlipInvestigationService
             funnel.UnsoldFlip = unsold;
         }
         return funnel;
+    }
+
+    /// <summary>
+    /// Outsped entries are partitioned by item tag, scanning the whole table timed out on every call
+    /// </summary>
+    internal async Task AddOutsped(FlipFunnel funnel, Guid auction)
+    {
+        if (string.IsNullOrEmpty(funnel.Tag))
+        {
+            funnel.Warnings.Add("outsped flips skipped: item tag unknown");
+            return;
+        }
+        var (outsped, warning) = await Guarded(async () => (await storage.GetOutspedFlips(funnel.Tag)).Where(o => o.TriggeredBy == auction).ToList(), "outsped flips", ExternalTimeout);
+        Add(funnel.Warnings, warning);
+        funnel.Outsped = outsped ?? [];
     }
 
     private static UnsoldFlipInfo ToInfo(UnsoldFlip unsold)

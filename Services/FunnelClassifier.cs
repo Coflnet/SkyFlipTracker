@@ -201,7 +201,7 @@ public static class FunnelClassifier
     {
         var result = new FunnelResult();
         result.Findings = BuildFindings(input);
-        result.FirstFound = result.Findings.Count == 0 ? null : result.Findings.Min(f => f.FoundTime);
+        result.FirstFound = FirstFound(result.Findings, stats.FirstReceive);
         var soldAt = stats.SoldAt ?? input.SoldAtOverride;
         result.SoldAt = soldAt;
         result.BuyerReceived = stats.BuyerReceiveCount > 0;
@@ -292,6 +292,21 @@ public static class FunnelClassifier
         return result;
     }
 
+    /// <summary>
+    /// Earliest finding, but never after the first send: a flip can only be sent once a finder found it,
+    /// so finder times later than the first receive are late writes (consumer lag or a re-find) and the receive bounds them.
+    /// </summary>
+    internal static DateTime? FirstFound(IReadOnlyCollection<FinderFinding> findings, DateTime? firstReceive)
+    {
+        if (findings.Count == 0)
+            return null;
+        var first = findings.Min(f => f.FoundTime);
+        if (firstReceive == null)
+            return first;
+        var receive = Utc(firstReceive.Value);
+        return receive < first ? receive : first;
+    }
+
     private static string Fmt(double? seconds) => seconds?.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture) ?? "?";
 
     private static double? Seconds(DateTime? later, DateTime? earlier)
@@ -317,8 +332,8 @@ public static class FunnelClassifier
         var result = new List<FinderFinding>();
         foreach (var context in input.Contexts ?? Array.Empty<FinderContext>())
         {
-            var flip = input.Flips?.FirstOrDefault(f => f.FinderType == context.Finder);
-            result.Add(new FinderFinding
+            var flip = input.Flips?.Where(f => f.FinderType == context.Finder).MinBy(f => f.Timestamp);
+            var finding = new FinderFinding
             {
                 Finder = context.Finder,
                 FoundTime = Utc(context.FoundTime),
@@ -326,21 +341,36 @@ public static class FunnelClassifier
                 TargetPrice = flip?.TargetPrice,
                 Props = context.Context,
                 AuctionContext = context.AuctionContext
-            });
+            };
+            if (IsOverwrittenByLaterFind(context, flip))
+                UseFlipTime(finding, flip);
+            result.Add(finding);
         }
-        foreach (var flip in input.Flips ?? Array.Empty<Flip>())
+        foreach (var flip in (input.Flips ?? Array.Empty<Flip>()).OrderBy(f => f.Timestamp))
         {
             if (result.Any(r => r.Finder == flip.FinderType))
                 continue;
-            var reported = IsReportedWithOwnTimestamp(flip.FinderType);
-            result.Add(new FinderFinding
-            {
-                Finder = flip.FinderType,
-                FoundTime = reported ? Utc(flip.Timestamp) : Utc(flip.Timestamp) - StoreDelay,
-                TimeSource = reported ? "reported" : "flip",
-                TargetPrice = flip.TargetPrice
-            });
+            var finding = new FinderFinding { Finder = flip.FinderType, TargetPrice = flip.TargetPrice };
+            UseFlipTime(finding, flip);
+            result.Add(finding);
         }
         return result.OrderBy(f => f.FoundTime).ToList();
+    }
+
+    /// <summary>
+    /// The context row (one per auction and finder) is upserted on every report, so a later re-find of the same auction
+    /// (eg. a re-check after somebody viewed the auction) replaces the first found time. The stored flip keeps the first
+    /// report. The first context is written before its flip (<see cref="StoreDelay"/> earlier), so a context written
+    /// clearly after the flip belongs to a later find.
+    /// </summary>
+    internal static bool IsOverwrittenByLaterFind(FinderContext context, Flip flip)
+        => flip != null && !IsReportedWithOwnTimestamp(flip.FinderType)
+            && Utc(context.FoundTime) > Utc(flip.Timestamp) + StoreDelay;
+
+    private static void UseFlipTime(FinderFinding finding, Flip flip)
+    {
+        var reported = IsReportedWithOwnTimestamp(flip.FinderType);
+        finding.FoundTime = reported ? Utc(flip.Timestamp) : Utc(flip.Timestamp) - StoreDelay;
+        finding.TimeSource = reported ? "reported" : "flip";
     }
 }
