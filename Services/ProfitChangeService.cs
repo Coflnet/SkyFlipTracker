@@ -255,8 +255,9 @@ public class ProfitChangeService
         var buyEnchants = buy.Enchantments ?? [];
         var sellEnchants = sell.Enchantments ?? [];
         var pricedEnchants = new List<(Core.Enchantment Enchant, PastFlip.ProfitChange Cost)>();
+        var turboMaterials = new Dictionary<PastFlip.ProfitChange, (long Gourd, long EnchantedGourd)>();
         foreach (var enchant in sellEnchants.Where(e => e.Type != unknownEnchant && !buyEnchants.Any(b => b.Type == e.Type && b.Level == e.Level)))
-            pricedEnchants.Add((enchant, await GetCostForEnchant(enchant, buy, sell)));
+            pricedEnchants.Add((enchant, await GetCostForEnchant(enchant, buy, sell, turboMaterials)));
 
         // A stored unknown can account for one sale enchantment of the same level.
         var unknownLevels = buyEnchants.Where(e => e.Type == unknownEnchant).Select(e => e.Level).ToList();
@@ -271,9 +272,21 @@ public class ProfitChangeService
                 .FirstOrDefault();
             pricedEnchants.Remove(match);
         }
+        var paidGourd = false;
+        var paidEnchantedGourd = false;
         foreach (var (_, cost) in pricedEnchants)
-            if (cost != null)
-                yield return cost;
+        {
+            if (cost == null)
+                continue;
+            // Each Gourd upgrades all eligible crops on the tool at once.
+            if (turboMaterials.TryGetValue(cost, out var turbo))
+            {
+                cost.Amount += (paidGourd ? turbo.Gourd : 0) + (paidEnchantedGourd ? turbo.EnchantedGourd : 0);
+                paidGourd |= turbo.Gourd > 0;
+                paidEnchantedGourd |= turbo.EnchantedGourd > 0;
+            }
+            yield return cost;
+        }
         var reforgeName = sell.Reforge.ToString().ToLower().Replace("_", "");
         if (sell.Reforge == Core.ItemReferences.Reforge.warped_on_aote)
         {
@@ -918,7 +931,8 @@ public class ProfitChangeService
         return current;
     }
 
-    private async Task<PastFlip.ProfitChange> GetCostForEnchant(Core.Enchantment item, Core.SaveAuction buy, Core.SaveAuction sell)
+    private async Task<PastFlip.ProfitChange> GetCostForEnchant(Core.Enchantment item, Core.SaveAuction buy, Core.SaveAuction sell,
+        Dictionary<PastFlip.ProfitChange, (long Gourd, long EnchantedGourd)> turboMaterials)
     {
         if (item.Type == Core.Enchantment.EnchantmentType.telekinesis)
             return null; // not a book anymore
@@ -944,23 +958,45 @@ public class ProfitChangeService
             }
             var enchantAtBuy = buy.Enchantments?.FirstOrDefault(e => e.Type == item.Type);
             var startLevel = enchantAtBuy?.Level ?? 0;
-            var (upgradeItem, upgradeCount, prerequisiteBook) = (item.Type, item.Level, startLevel) switch
+            var upgradeItem = PropertyMapper.EnchantUpgradeItem(item);
+            if (upgradeItem != null && startLevel < item.Level)
             {
-                (Core.Enchantment.EnchantmentType.efficiency, >= 6 and <= 10, _) when startLevel < item.Level
-                    => ("SIL_EX", item.Level - Math.Max(startLevel, Constants.MaxEnchantmentTableLevel[item.Type]), null),
-                // Pointy Eye was introduced in SkyBlock 0.28. Preserve book pricing for earlier sales.
-                (Core.Enchantment.EnchantmentType.critical, 7, < 7) when sell.End >= new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc)
-                    => ("POINTY_EYE", 1, "ENCHANTMENT_CRITICAL_6"),
-                (Core.Enchantment.EnchantmentType.venomous, 7, < 7) => ("FATEFUL_STINGER", 1, "ENCHANTMENT_VENOMOUS_6"),
-                _ => (null, 0, null)
-            };
-            var bookRequired = prerequisiteBook != null && startLevel < 6;
-            var bookPrice = bookRequired ? itemValues.GetValueOrDefault(prerequisiteBook) : 0;
-            if (upgradeItem != null && itemValues.TryGetValue(upgradeItem, out var upgradePrice) && upgradePrice is > 0 and < 500_000_000
-                && (!bookRequired || bookPrice is > 0 and < 500_000_000))
-            {
-                var label = enchantAtBuy == null ? $"Enchant {item.Type} {item.Level}" : $"Enchant {item.Type} from {startLevel} to {item.Level}";
-                return new(label, -(upgradePrice * upgradeCount + bookPrice));
+                var upgradeAvailableAtSale = upgradeItem switch
+                {
+                    "POINTY_EYE" => sell.End >= new DateTime(2026, 12, 8, 0, 0, 0, DateTimeKind.Utc), // 0.28
+                    "ENDSTONE_IDOL" => sell.End >= new DateTime(2025, 8, 5, 0, 0, 0, DateTimeKind.Utc), // 0.23.3
+                    "TURBO_GOURD" or "ENCHANTED_TURBO_GOURD" => sell.End >= new DateTime(2026, 4, 28, 0, 0, 0, DateTimeKind.Utc), // 0.24.4
+                    _ => true
+                };
+                var label = $"Enchant {item.Type} {item.Level}";
+                var prefix = $"ENCHANTMENT_{item.Type.ToString().ToUpperInvariant()}_";
+                if (upgradeAvailableAtSale)
+                {
+                    var materialPrice = itemValues.GetValueOrDefault(upgradeItem);
+                    var isSilex = upgradeItem == "SIL_EX";
+                    var materialCount = isSilex ? item.Level - Math.Max(startLevel, Constants.MaxEnchantmentTableLevel[item.Type]) : 1;
+                    var needsFirstGourd = upgradeItem == "ENCHANTED_TURBO_GOURD" && startLevel < item.Level - 1;
+                    var firstGourdPrice = needsFirstGourd ? itemValues.GetValueOrDefault("TURBO_GOURD") : 0;
+                    var baseLevel = item.Level - (needsFirstGourd ? 2 : 1);
+                    var needsBook = !isSilex && startLevel < baseLevel;
+                    var bookPrice = needsBook ? itemValues.GetValueOrDefault(prefix + baseLevel) : 0;
+                    if (IsQuote(materialPrice) && (!needsFirstGourd || IsQuote(firstGourdPrice)) && (!needsBook || IsQuote(bookPrice)))
+                    {
+                        var upgradeLabel = enchantAtBuy == null ? label : $"Enchant {item.Type} from {startLevel} to {item.Level}";
+                        var cost = new PastFlip.ProfitChange(upgradeLabel, -(long)(materialPrice * materialCount) - (long)firstGourdPrice - (long)bookPrice);
+                        if (upgradeItem == "TURBO_GOURD")
+                            turboMaterials[cost] = ((long)materialPrice, 0);
+                        else if (upgradeItem == "ENCHANTED_TURBO_GOURD")
+                            turboMaterials[cost] = ((long)firstGourdPrice, (long)materialPrice);
+                        return cost;
+                    }
+                }
+
+                // A quoted finished book is another acquisition path. An incomplete recipe is not a quote.
+                var finishedBook = itemValues.GetValueOrDefault(prefix + item.Level);
+                if (IsQuote(finishedBook))
+                    return new(label, -finishedBook);
+                return PastFlip.ProfitChange.Unavailable(label, sell.Tag);
             }
             var sellValue = GetCostForEnchant(item, sell, itemValues, item); //mapper.EnchantValue(item, sell.FlatenedNBT, itemValues);
             var buyValue = 0L;
@@ -1008,6 +1044,8 @@ public class ProfitChangeService
         }
 
         return found;
+
+        static bool IsQuote(double price) => price is > 0 and < 500_000_000;
 
         static bool IsProbablyCombinable(Core.Enchantment item)
         {

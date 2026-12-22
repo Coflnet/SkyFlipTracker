@@ -1826,6 +1826,77 @@ public class ProfitChangeTests
         Assert.That(changes.Single(c => c.Label.StartsWith($"Enchant {type}")).Amount, Is.EqualTo(expectedCost));
     }
 
+    [TestCase(0, 400_000, false, 2_100_000)]
+    [TestCase(5, 400_000, true, 2_000_000)]
+    [TestCase(6, 0, true, 1_600_000)]
+    [TestCase(0, 0, false, 0)]
+    public async Task TurboCropUpgradesChargeEachGourdOnce(byte start, int gourdPrice, bool secondCrop, int expectedCost)
+    {
+        var buy = CreateAuction("HOE");
+        if (start > 0)
+            buy.Enchantments.Add(new(Enchant.turbo_wheat, start));
+        if (expectedCost == 0)
+            buy.Enchantments.Add(new(Enchant.unknown, 7));
+        var sell = CreateAuction("HOE");
+        sell.End = new DateTime(2026, 12, 12, 0, 0, 0, DateTimeKind.Utc);
+        sell.Enchantments.Add(new(Enchant.turbo_wheat, 7));
+        if (secondCrop)
+        {
+            buy.Enchantments.Add(new(Enchant.turbo_carrot, start));
+            sell.Enchantments.Add(new(Enchant.turbo_carrot, 7));
+        }
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+        [
+            new("ENCHANTMENT_TURBO_WHEAT_5", 100_000, sellPrice: 100_000),
+            new("TURBO_GOURD", gourdPrice, sellPrice: gourdPrice),
+            new("ENCHANTED_TURBO_GOURD", 1_600_000, sellPrice: 1_600_000)
+        ]);
+
+        var changes = (await service.GetChanges(buy, sell)).Where(c => c.Label.StartsWith("Enchant turbo_")).ToList();
+
+        changes.Should().HaveCount(secondCrop ? 2 : 1);
+        changes.Sum(c => c.Amount).Should().Be(-expectedCost);
+        changes.Any(c => c.PriceUnavailable).Should().Be(expectedCost == 0);
+    }
+
+    [TestCase(4, 10_000_000)]
+    [TestCase(5, 3_000_000)]
+    public async Task EnderSlayerSevenUsesIdolAfterTheForagingUpdate(int saleDay, int expectedCost)
+    {
+        var buy = CreateAuction("ATOMSPLIT_KATANA");
+        buy.Enchantments.Add(new(Enchant.ender_slayer, 6));
+        var sell = CreateAuction(buy.Tag);
+        sell.End = new DateTime(2025, 8, saleDay, 0, 0, 0, DateTimeKind.Utc);
+        sell.Enchantments.Add(new(Enchant.ender_slayer, 7));
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+        [
+            new("ENCHANTMENT_ENDER_SLAYER_7", 10_000_000, sellPrice: 10_000_000),
+            new("ENDSTONE_IDOL", 3_000_000, sellPrice: 3_000_000)
+        ]);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Single(c => c.Label.StartsWith("Enchant ender_slayer")).Amount.Should().Be(-expectedCost);
+    }
+
+    [Test]
+    public async Task UnpricedSmiteUpgradeCannotCreditThePurchasedBook()
+    {
+        var buy = CreateAuction("HYPERION");
+        buy.Enchantments.Add(new(Enchant.smite, 5));
+        var sell = CreateAuction(buy.Tag);
+        sell.Enchantments.Add(new(Enchant.smite, 7));
+        bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() =>
+        [
+            new("ENCHANTMENT_SMITE_1", 1_000, sellPrice: 1_000),
+            new("ENCHANTMENT_SMITE_5", 16_000, sellPrice: 16_000)
+        ]);
+
+        var changes = await service.GetChanges(buy, sell);
+
+        changes.Should().Contain(c => c.Label.StartsWith("Enchant smite") && c.PriceUnavailable && c.Amount == 0);
+    }
+
     [Test]
     public async Task GoldenBountyScavengerUpgrade()
     {
@@ -1835,11 +1906,14 @@ public class ProfitChangeTests
                     new() { Type = Core.Enchantment.EnchantmentType.scavenger, Level = 6  }};
         buy.Enchantments = new() { new() { Type = Core.Enchantment.EnchantmentType.scavenger, Level = 5 } };
         bazaarApi.Setup(p => p.GetAllPricesAsync(0, default))
-            .ReturnsAsync(() => new() { new("GOLDEN_BOUNTY", 27_000_000, sellPrice: 26_000_000) });
+            .ReturnsAsync(() => [
+                new("GOLDEN_BOUNTY", 27_000_000, sellPrice: 26_000_000),
+                new("ENCHANTMENT_SCAVENGER_5", 2_000_000, sellPrice: 2_000_000)
+            ]);
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
         Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-29501200));
-        Assert.That(changes[1].Label, Is.EqualTo("Enchant scavenger 6"));
+        Assert.That(changes[1].Label, Is.EqualTo("Enchant scavenger from 5 to 6"));
     }
 
     [Test]

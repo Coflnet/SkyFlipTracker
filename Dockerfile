@@ -2,7 +2,7 @@ FROM mcr.microsoft.com/dotnet/sdk:10.0-noble@sha256:1c547a334138af68cb39bc40ac7c
 WORKDIR /build
 RUN git init dev \
     && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git \
-    && git -C dev fetch --depth=1 origin d0355e4da42a6cd535e1073c07f70dd80981c2f4 \
+    && git -C dev fetch --depth=1 origin c2c198cad43bdf5cbae7e7f2efff70b72f990c92 \
     && git -C dev checkout --detach FETCH_HEAD
 WORKDIR /build/sky
 COPY SkyFlipTracker.csproj SkyFlipTracker.csproj
