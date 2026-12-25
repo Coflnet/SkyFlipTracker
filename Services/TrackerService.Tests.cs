@@ -121,6 +121,7 @@ public class TrackerServiceTests
     [Test]
     [TestCase("§7[Lvl 1] §6Bat", "[Lvl 60] Bat", "[Lvl 1->60] Bat")]
     [TestCase("[Lvl 30] Bat", "§7[Lvl 100] §6Bat", "§7[Lvl 30->100] §6Bat")]
+    [TestCase("§f §7[Lvl 100] §6Bat", "§f §7[Lvl 120] §6Bat", "§f §7[Lvl 100->120] §6Bat")]
     public void CheckLevelDisplay(string startName, string sellName, string expected)
     {
         var buy = new ApiSaveAuction()
