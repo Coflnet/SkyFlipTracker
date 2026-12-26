@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Client.Api;
 using Coflnet.Sky.Core;
@@ -1454,16 +1455,13 @@ namespace Coflnet.Sky.SkyAuctionTracker.Services
             {
                 // level changed 
                 // get original level from string [Lvl 63] Bat
-                var start = buy.ItemName.IndexOf(' ');
-                var endIndex = buy.ItemName.IndexOf(']') - start;
-                if (endIndex < 0)
+                var level = Regex.Match(buy.ItemName, @"Lvl (\d+)").Groups[1].Value;
+                if (level == "")
                 {
                     Console.Write($"Could not find level in {buy.ItemName}");
                     return name;
                 }
-                var level = ParseFloat(buy.ItemName.Substring(start, endIndex));
-                var insertAt = name.IndexOf(' ') + 1;
-                name = name.Insert(insertAt, $"{level}->");
+                name = name.Replace("Lvl ", $"Lvl {level}->");
             }
 
             return name;
