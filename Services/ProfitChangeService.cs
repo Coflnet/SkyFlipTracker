@@ -359,7 +359,7 @@ public class ProfitChangeService
         var listCostFactor = 1f;
         if (startingBid == 0)
             startingBid = highestBid;
-        if (startingBid > 10_000_000)
+        if (startingBid >= 10_000_000)
             listCostFactor = 2;
         if (startingBid >= 100_000_000)
             listCostFactor = 2.5f;
@@ -373,7 +373,7 @@ public class ProfitChangeService
         {
             Amount = (long)-(
                 startingBid * listCostFactor / 100 // listing fee
-                + (highestBid > 1_000_000 ? highestBid * 0.01 : 0) // claiming fee
+                + Math.Max(0, Math.Min(highestBid * 0.01, highestBid - 1_000_000)) // claiming fee, leaves at least 1M
                 + 1200 // time fee
                 ),
             Label = "ah tax"
