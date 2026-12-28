@@ -787,7 +787,7 @@ public class ProfitChangeTests
                 .ReturnsAsync(() => new() { Median = 5_000_000 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-(5_000_000 + 600_000 + 201200)));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-(5_000_000 + 600_000 + 301200)));
     }
     [Test]
     public async Task AddFullHotFumingPotatoBooks()
@@ -1056,7 +1056,7 @@ public class ProfitChangeTests
                 .ReturnsAsync(() => new() { Median = 5_000_000 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(1), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-201200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-301200));
     }
 
     [Test]
@@ -1252,7 +1252,7 @@ public class ProfitChangeTests
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default)).ReturnsAsync(() => new() { Median = 1_000_000 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-80201200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-80301200));
         Assert.That(changes[1].Label, Is.EqualTo("80x Thunder in a bottle"));
     }
 
@@ -1278,7 +1278,7 @@ public class ProfitChangeTests
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default)).ReturnsAsync(() => new() { Median = 1_000_000 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-9201200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-9301200));
         Assert.That(changes[1].Label, Is.EqualTo("9x Thunder in a bottle"));
     }
     [Test]
@@ -1303,7 +1303,7 @@ public class ProfitChangeTests
         pricesApi.Setup(p => p.ApiItemPriceItemTagGetAsync(It.IsAny<string>(), null, 0, default)).ReturnsAsync(() => new() { Median = 1_000_000 });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-100201200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-100301200));
         Assert.That(changes[1].Label, Is.EqualTo("100x Thunder in a bottle"));
     }
 
@@ -1443,7 +1443,7 @@ public class ProfitChangeTests
             .ReturnsAsync(() => new() { new("ENCHANTMENT_SHARPNESS_6", 3_000_000, sellPrice: 2_000_000) });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-2_201_200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-2_301_200));
     }
 
     [TestCase(2, -1879080000)]
@@ -1482,7 +1482,7 @@ public class ProfitChangeTests
         var changes = await service.GetChanges(buy, sell);
 
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-20_201_200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-20_301_200));
     }
 
     [Test]
@@ -1609,7 +1609,7 @@ public class ProfitChangeTests
         bazaarApi.Setup(p => p.GetAllPricesAsync(0, default)).ReturnsAsync(() => new() { new("ENCHANTMENT_SHARPNESS_7", 20_000_000, sellPrice: 20_000_000) });
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-20_201_200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-20_301_200));
     }
 
     /// <summary>
@@ -1682,7 +1682,7 @@ public class ProfitChangeTests
         var changes = await service.GetChanges(buy, sell);
 
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-60201200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-60301200));
     }
 
     [Test]
@@ -2194,7 +2194,7 @@ public class ProfitChangeTests
         SetupPetLevelService();
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-398413));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-498413));
     }
     [Test]
     public async Task KeepExp()
@@ -2248,7 +2248,7 @@ public class ProfitChangeTests
         SetupPetLevelService();
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(1), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-201200));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-301200));
     }
     [Test]
     public async Task SubzeroWispUpgradeWithHypergolicGabagool()
@@ -2281,7 +2281,7 @@ public class ProfitChangeTests
             , 800_000_000);
         var changes = await service.GetChanges(buy, sell);
         Assert.That(changes.Count, Is.EqualTo(2), JsonConvert.SerializeObject(changes, Formatting.Indented));
-        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-201_200 - (long)(ProfitChangeService.ExpPetMaxLevel * (8_000_000f / 3_276_800))));
+        Assert.That(changes.Sum(c => c.Amount), Is.EqualTo(-301_200 - (long)(ProfitChangeService.ExpPetMaxLevel * (8_000_000f / 3_276_800))));
     }
 
     [Test]
