@@ -3171,6 +3171,10 @@ public class ProfitChangeTests
     }
 
     [Test]
+    public void ClaimingLeavesAtLeastOneMillion()
+        => Assert.That(service.GetAhTax(1_005_000).Amount, Is.EqualTo(-(10_050 + 5_000 + 1200)));
+
+    [Test]
     public async Task PetItemRemoved_FallsBackToMarketPrice_WhenNoSaleFound()
     {
         var flipperId = Guid.NewGuid().ToString("N");
