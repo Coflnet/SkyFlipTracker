@@ -150,6 +150,19 @@ public class TrackerServiceTests
     }
 
     [Test]
+    public void TradeItemKeepsPotatoBooksUnderAuctionName()
+    {
+        // a Daedalus Axe bought via trade with 15 books was charged 10 hot + 5 fuming books on resale,
+        // the trade item had "hot_potato_count" while the sold auction and the upgrade check use "hpc"
+        var trade = JsonConvert.DeserializeObject<PlayerState.Client.Model.Item>("""
+        {"id":1,"itemName":"§dWithered Daedalus Axe","tag":"DAEDALUS_AXE","extraAttributes":{"hot_potato_count":15,"modifier":"withered","uid":"0e9fe2583dd2","uuid":"837cad89-874e-4ede-9a16-0e9fe2583dd2","tier":5},"enchantments":{},"count":1}
+        """);
+        var service = new RepresentationConverter(NullLogger<RepresentationConverter>.Instance, null);
+        var auction = service.FromItemRepresent(trade);
+        auction.FlatenedNBT.Should().Contain("hpc", "15").And.NotContainKey("hot_potato_count");
+    }
+
+    [Test]
     public async Task UpdateBuyWithTradeState()
     {
         var buy = JsonConvert.DeserializeObject<ApiSaveAuction>("""
